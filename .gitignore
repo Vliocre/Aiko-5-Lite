@@ -1,0 +1,8 @@
+backend/.env
+backend/node_modules/
+backend/dist/
+backend/auth_info_baileys*/
+backend/*.db*
+backend/data/
+backend/assets/daget-sticker.webp
+*.log

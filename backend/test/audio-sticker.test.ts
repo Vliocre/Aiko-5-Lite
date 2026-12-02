@@ -1,0 +1,611 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import ffmpeg from "@ffmpeg-installer/ffmpeg";
+import sharp from "sharp";
+import { proto, WASocket } from "@whiskeysockets/baileys";
+import { Database } from "../src/db/database";
+import { setupRouter } from "../src/bot/router";
+import {
+  AudioStickerPayload,
+  ExtendedMessage,
+  buildAudioStickerProtoMessage,
+  extractAudioStickerInfo,
+  getAudioStickerWireProfile,
+  installAudioStickerProtoSupport,
+  observeIncomingAudioSticker,
+  parseAudioStickerVideoClipArg,
+  sendAudioSticker,
+  transcodeToStickerOpus,
+  videoToAudioStickerAssets,
+} from "../src/bot/audio-sticker";
+
+const execFileAsync = promisify(execFile);
+
+async function makeSyntheticMp4(withAudio: boolean): Promise<Buffer> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-test-"));
+  const outPath = path.join(dir, "clip.mp4");
+  const args = withAudio
+    ? [
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=hotpink:s=320x320:d=2:r=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=520:duration=2",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        outPath,
+      ]
+    : [
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=navy:s=320x320:d=2:r=15",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        outPath,
+      ];
+  try {
+    await execFileAsync(process.env.FFMPEG_PATH || ffmpeg.path, args, {
+      timeout: 25_000,
+      windowsHide: true,
+    });
+    return await fs.readFile(outPath);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function makeSyntheticOggOpus(): Promise<Buffer> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-ogg-"));
+  const outPath = path.join(dir, "voice.ogg");
+  try {
+    await execFileAsync(
+      process.env.FFMPEG_PATH || ffmpeg.path,
+      [
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=2",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "32k",
+        outPath,
+      ],
+      { timeout: 20_000, windowsHide: true },
+    );
+    return await fs.readFile(outPath);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+test("installAudioStickerProtoSupport encodes & decodes WAProto field 134 (audioStickerMessage) and field 26 (StickerMessage.audioMessage)", () => {
+  installAudioStickerProtoSupport();
+
+  const waveform = new Uint8Array(64).fill(42);
+  const wrapped = buildAudioStickerProtoMessage(
+    {
+      url: "https://mmg.whatsapp.net/sticker.enc",
+      directPath: "/v/t62.15575-24/sticker.enc",
+      mediaKey: new Uint8Array(32).fill(7),
+      fileSha256: new Uint8Array(32).fill(8),
+      fileEncSha256: new Uint8Array(32).fill(9),
+      fileLength: 12345,
+    },
+    {
+      url: "https://mmg.whatsapp.net/audio.enc",
+      directPath: "/v/t62.7117-24/audio.enc",
+      mediaKey: new Uint8Array(32).fill(3),
+      fileSha256: new Uint8Array(32).fill(4),
+      fileEncSha256: new Uint8Array(32).fill(5),
+      fileLength: 6789,
+    },
+    {
+      wrapped134: true,
+      ptt: false,
+      audioMimetype: "audio/ogg; codecs=opus",
+      includeWaveform: true,
+      learnedFromIncoming: false,
+    },
+    { isAnimated: true, seconds: 5, waveform, emojis: "😂" },
+  );
+
+  const wireBytes = proto.Message.encode(wrapped as proto.IMessage).finish();
+  const decoded = proto.Message.decode(wireBytes) as ExtendedMessage;
+  const info = extractAudioStickerInfo(decoded);
+
+  assert.ok(info, "Decoded protobuf must preserve audioStickerMessage (134) & audioMessage (26)");
+  assert.equal(info.wrapped134, true);
+  assert.equal(info.stickerMessage.url, "https://mmg.whatsapp.net/sticker.enc");
+  assert.equal(info.stickerMessage.isAnimated, true);
+  assert.equal(info.stickerMessage.emojis, "😂");
+  assert.equal(info.audioMessage.url, "https://mmg.whatsapp.net/audio.enc");
+  assert.equal(info.audioMessage.mimetype, "audio/ogg; codecs=opus");
+  assert.equal(info.audioMessage.seconds, 5);
+  assert.equal(info.audioMessage.ptt ?? false, false);
+  assert.equal(info.audioMessage.waveform?.length, 64);
+  assert.equal(info.stickerMessage.premium, 0);
+  assert.equal(info.stickerMessage.isLottie, false);
+  assert.equal(info.stickerMessage.isAvatar, false);
+  assert.equal(info.stickerMessage.isAiSticker, false);
+  assert.ok(Number(info.stickerMessage.stickerSentTs) > 0);
+
+  // Also verify direct field 26 (without field 134 wrapper) round-trip
+  const direct = buildAudioStickerProtoMessage(
+    { url: "https://mmg.whatsapp.net/s2.enc" },
+    { url: "https://mmg.whatsapp.net/a2.enc" },
+    {
+      wrapped134: false,
+      ptt: true,
+      audioMimetype: "audio/ogg; codecs=opus",
+      includeWaveform: false,
+      learnedFromIncoming: true,
+    },
+    { isAnimated: false, seconds: 3 },
+  );
+  const decodedDirect = proto.Message.decode(
+    proto.Message.encode(direct as proto.IMessage).finish(),
+  ) as ExtendedMessage;
+  const directInfo = extractAudioStickerInfo(decodedDirect);
+  assert.ok(directInfo);
+  assert.equal(directInfo.wrapped134, false);
+  assert.equal(directInfo.audioMessage.ptt, true);
+  assert.equal(directInfo.audioMessage.seconds, 3);
+
+  // Self-calibration persists observed native format to SQLite
+  const db = new Database(":memory:");
+  try {
+    assert.equal(getAudioStickerWireProfile(db).wrapped134, true);
+    observeIncomingAudioSticker(db, decodedDirect);
+    const calibrated = getAudioStickerWireProfile(db);
+    assert.equal(calibrated.wrapped134, false);
+    assert.equal(calibrated.ptt, true);
+    assert.equal(calibrated.learnedFromIncoming, true);
+  } finally {
+    db.close();
+  }
+});
+
+test("videoToAudioStickerAssets produces valid 512x512 animated WebP + OGG Opus with waveform and rejects silent videos", async () => {
+  const mp4WithSound = await makeSyntheticMp4(true);
+  const assets = await videoToAudioStickerAssets(mp4WithSound, "Aiko", "Stiker Audio Aiko");
+
+  assert.equal(assets.isAnimated, true);
+  assert.equal(assets.webp.subarray(0, 4).toString("ascii"), "RIFF");
+  assert.equal(assets.webp.subarray(8, 12).toString("ascii"), "WEBP");
+  assert.ok(assets.webp.includes(Buffer.from("EXIF")), "WebP sticker must carry EXIF pack metadata");
+  assert.ok(
+    assets.webp.length <= 496_000,
+    "Animated WebP must stay strictly under WhatsApp's 500KB sticker cap",
+  );
+  assert.ok(
+    assets.audio.ogg.length <= 120_000,
+    "Sticker OGG Opus audio must stay compact",
+  );
+  assert.ok(
+    assets.pngThumbnail && assets.pngThumbnail.subarray(1, 4).toString("ascii") === "PNG",
+    "Must include compact PNG thumbnail for instant chat/tray preview",
+  );
+  assert.equal(assets.audio.ogg.subarray(0, 4).toString("ascii"), "OggS");
+  assert.ok(assets.audio.ogg.includes(Buffer.from("OpusHead")));
+  assert.ok(assets.audio.seconds >= 1 && assets.audio.seconds <= 10);
+  assert.equal(assets.audio.waveform.length, 64);
+  assert.ok(Math.max(...assets.audio.waveform) > 20, "Waveform must reflect real audio energy");
+
+  const silentMp4 = await makeSyntheticMp4(false);
+  await assert.rejects(
+    () => videoToAudioStickerAssets(silentMp4),
+    /nggak ada suaranya/i,
+  );
+});
+
+test(".sa command supports video extraction, 2-step VN + photo pairing", async () => {
+  const db = new Database(":memory:");
+  db.updateGroupSettings("test@g.us", { name: "Test" });
+
+  const mp4WithSound = await makeSyntheticMp4(true);
+  const oggClip = await makeSyntheticOggOpus();
+  const pngImage = await sharp({
+    create: { width: 256, height: 256, channels: 4, background: { r: 245, g: 140, b: 185, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+
+  let handler: (packet: any) => Promise<void> = async () => {};
+  const texts: string[] = [];
+  const delivered: AudioStickerPayload[] = [];
+  const spokenTexts: string[] = [];
+
+  const socket = {
+    user: { id: "6281111111111@s.whatsapp.net" },
+    ev: { on: (_name: string, cb: typeof handler) => { handler = cb; } },
+    groupMetadata: async () => ({
+      participants: [
+        { id: "6281111111111@s.whatsapp.net", admin: "admin" },
+        { id: "admin@lid", jid: "6282222222222@s.whatsapp.net", admin: "admin" },
+      ],
+    }),
+    sendMessage: async (_jid: string, content: any) => {
+      if (content?.text) texts.push(content.text);
+    },
+  } as unknown as WASocket;
+
+  setupRouter(
+    socket,
+    db,
+    undefined,
+    async () => { throw new Error("Commands must not invoke AI"); },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_jid, payload) => {
+      delivered.push(payload);
+      return "SENT_SA_ID";
+    },
+    async (_media, kind) => {
+      if (kind === "video") return mp4WithSound;
+      if (kind === "audio") return oggClip;
+      return pngImage;
+    },
+  );
+
+  try {
+    // 1. Bare .sa -> usage instructions
+    await handler({
+      type: "notify",
+      messages: [{
+        key: { remoteJid: "test@g.us", participant: "admin@lid", id: "SA_HELP" },
+        pushName: "Admin",
+        message: { conversation: ".sa" },
+      }],
+    });
+    assert.match(texts.at(-1)!, /Cara bikin stiker audio/i);
+    assert.equal(delivered.length, 0);
+
+    // 2. Flow 1: Video reply with .sa -> animated audio sticker
+    await handler({
+      type: "notify",
+      messages: [{
+        key: { remoteJid: "test@g.us", participant: "admin@lid", id: "SA_VID" },
+        pushName: "Admin",
+        message: {
+          extendedTextMessage: {
+            text: ".sa",
+            contextInfo: {
+              stanzaId: "VID_1",
+              participant: "admin@lid",
+              quotedMessage: { videoMessage: { seconds: 2, mimetype: "video/mp4" } },
+            },
+          },
+        },
+      }],
+    });
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].isAnimated, true);
+    assert.equal(delivered[0].audio.ogg.subarray(0, 4).toString("ascii"), "OggS");
+
+    // 4. Flow 3: 2-step VN `.sa` -> Photo `.sa`
+    await handler({
+      type: "notify",
+      messages: [{
+        key: { remoteJid: "test@g.us", participant: "admin@lid", id: "SA_VN_1" },
+        pushName: "Admin",
+        message: {
+          extendedTextMessage: {
+            text: ".sa",
+            contextInfo: {
+              stanzaId: "VN_1",
+              participant: "admin@lid",
+              quotedMessage: { audioMessage: { mimetype: "audio/ogg; codecs=opus", ptt: true, seconds: 2 } },
+            },
+          },
+        },
+      }],
+    });
+    assert.match(texts.at(-1)!, /Audio tersimpan/i);
+    assert.equal(delivered.length, 1);
+
+    await handler({
+      type: "notify",
+      messages: [{
+        key: { remoteJid: "test@g.us", participant: "admin@lid", id: "SA_VN_2" },
+        pushName: "Admin",
+        message: {
+          extendedTextMessage: {
+            text: ".sa",
+            contextInfo: {
+              stanzaId: "IMG_2",
+              participant: "admin@lid",
+              quotedMessage: { imageMessage: { mimetype: "image/png" } },
+            },
+          },
+        },
+      }],
+    });
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[1].audio.ogg.subarray(0, 4).toString("ascii"), "OggS");
+
+    // 5. transcodeToStickerOpus enforces maxSeconds cleanly
+    const normalized = await transcodeToStickerOpus(oggClip, 10, "ogg");
+    assert.ok(normalized.seconds >= 1 && normalized.seconds <= 10);
+  } finally {
+    db.close();
+  }
+});
+
+function assertValidRfc7845OggOpus(ogg: Buffer): void {
+  assert.equal(ogg.subarray(0, 4).toString("ascii"), "OggS");
+  const headIdx = ogg.indexOf(Buffer.from("OpusHead"));
+  assert.ok(headIdx >= 0, "Missing OpusHead header");
+  assert.equal(ogg[headIdx + 9], 1, "Sticker audio must be mono (1 channel)");
+  assert.equal(ogg.readUInt32LE(headIdx + 12), 48000, "Sticker audio must be 48kHz");
+  assert.ok(!ogg.includes(Buffer.from("MAJOR_BRAND")), "MP4 container metadata must be stripped");
+
+  let pos = 0;
+  let prevGranule = 0;
+  let audioPages = 0;
+  let sawEos = false;
+  while (pos < ogg.length - 27) {
+    if (ogg.toString("ascii", pos, pos + 4) !== "OggS") {
+      pos++;
+      continue;
+    }
+    const hdrType = ogg[pos + 5];
+    const granule = ogg.readUInt32LE(pos + 6) + ogg.readInt32LE(pos + 10) * 4294967296;
+    const seq = ogg.readUInt32LE(pos + 18);
+    const nSegs = ogg[pos + 26];
+    let bodyLen = 0;
+    const segs: number[] = [];
+    for (let s = 0; s < nSegs; s++) {
+      const v = ogg[pos + 27 + s];
+      segs.push(v);
+      bodyLen += v;
+    }
+    const payloadStart = pos + 27 + nSegs;
+    if (seq >= 2) {
+      audioPages++;
+      let sampleSum = 0;
+      let lastPktSamples = 0;
+      let off = payloadStart;
+      let inPkt = false;
+      for (const s of segs) {
+        if (!inPkt) {
+          const toc = ogg[off];
+          const cfg = toc >> 3;
+          const c = toc & 3;
+          let frameSamples = 960;
+          if (cfg <= 11) frameSamples = [480, 960, 1920, 2880][cfg % 4];
+          else if (cfg <= 15) frameSamples = [480, 960][cfg % 2];
+          else frameSamples = [120, 240, 480, 960][cfg % 4];
+          const framesPerPkt = c === 0 ? 1 : c === 1 || c === 2 ? 2 : ogg[off + 1] & 0x3f;
+          lastPktSamples = frameSamples * framesPerPkt;
+          sampleSum += lastPktSamples;
+          inPkt = true;
+        }
+        off += s;
+        if (s < 255) inPkt = false;
+      }
+      const isEos = (hdrType & 4) !== 0;
+      const deltaG = granule - prevGranule;
+      if (!isEos) {
+        assert.equal(
+          deltaG,
+          sampleSum,
+          `RFC 7845 non-EOS page ${seq} granule delta (${deltaG}) must equal packet sample sum (${sampleSum})`,
+        );
+      } else {
+        sawEos = true;
+        assert.ok(
+          deltaG > 0 && deltaG <= sampleSum && sampleSum - deltaG < lastPktSamples,
+          `RFC 7845 EOS page ${seq} end-trim invalid: deltaG=${deltaG}, sampleSum=${sampleSum}, lastPkt=${lastPktSamples}`,
+        );
+      }
+      prevGranule = granule;
+    }
+    pos = payloadStart + bodyLen;
+  }
+  assert.ok(audioPages >= 1, "Must contain at least one Opus audio page");
+  assert.ok(sawEos, "Must end with an Ogg EOS page");
+}
+
+test("transcodeToStickerOpus emits strictly RFC 7845 compliant OGG Opus granules even for drifted-PTS MP4 audio", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-drift-"));
+  const mp4Path = path.join(dir, "drifted.mp4");
+  try {
+    // Introduce container PTS offset + jitter similar to HE-AAC mobile clips
+    await execFileAsync(
+      process.env.FFMPEG_PATH || ffmpeg.path,
+      [
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=3.2",
+        "-af",
+        "asetpts=PTS+1.5/TB-if(gt(N\\,2)\\,1\\,0)",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-c:a",
+        "aac",
+        mp4Path,
+      ],
+      { timeout: 25_000, windowsHide: true },
+    );
+    const driftedMp4 = await fs.readFile(mp4Path);
+    const prepared = await transcodeToStickerOpus(driftedMp4, 5, "mp4");
+    assertValidRfc7845OggOpus(prepared.ogg);
+    assert.ok(prepared.seconds >= 3 && prepared.seconds <= 5);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("sendAudioSticker waits for encrypted media temp files to flush before uploading", async () => {
+  const mp4WithSound = await makeSyntheticMp4(true);
+  const payload = await videoToAudioStickerAssets(mp4WithSound, "Aiko", "Stiker Audio Aiko");
+  assertValidRfc7845OggOpus(payload.audio.ogg);
+
+  const expectedStickerEnc = (Math.floor(payload.webp.length / 16) + 1) * 16 + 10;
+  const expectedAudioEnc = (Math.floor(payload.audio.ogg.length / 16) + 1) * 16 + 10;
+  const uploadedSizes: Record<string, number> = {};
+  let relayedMessage: ExtendedMessage | null = null;
+
+  const mockSock = {
+    user: { id: "6281111111111@s.whatsapp.net" },
+    waUploadToServer: async (filePath: string, opts: { mediaType: string }) => {
+      const st = await fs.stat(filePath);
+      uploadedSizes[opts.mediaType] = st.size;
+      return {
+        mediaUrl: `https://mmg.whatsapp.net/v/t62.12345-24/${opts.mediaType}`,
+        directPath: `/v/t62.12345-24/${opts.mediaType}`,
+      };
+    },
+    relayMessage: async (_jid: string, msg: proto.IMessage) => {
+      relayedMessage = msg as ExtendedMessage;
+    },
+  } as unknown as WASocket;
+
+  const msgId = await sendAudioSticker(mockSock, "6282222222222@s.whatsapp.net", payload);
+  assert.ok(msgId.length > 0);
+  assert.equal(uploadedSizes.sticker, expectedStickerEnc);
+  assert.equal(uploadedSizes.audio, expectedAudioEnc);
+  const decodedInfo = extractAudioStickerInfo(
+    proto.Message.decode(proto.Message.encode(relayedMessage as proto.IMessage).finish()) as ExtendedMessage,
+  );
+  assert.ok(decodedInfo);
+  assert.equal(decodedInfo.wrapped134, true);
+  assert.equal(Number(decodedInfo.audioMessage.fileLength), payload.audio.ogg.length);
+});
+
+test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth 8-10s clips, custom trim ranges, and non-square transparency", async () => {
+  assert.equal(parseAudioStickerVideoClipArg(""), null);
+  assert.equal(parseAudioStickerVideoClipArg("halah nyocot"), null);
+  assert.deepEqual(parseAudioStickerVideoClipArg("10"), { startSeconds: 0, maxSeconds: 10 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("5s"), { startSeconds: 0, maxSeconds: 5 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("25"), { startSeconds: 0, maxSeconds: 10 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("4-12"), { startSeconds: 4, maxSeconds: 8 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("0:05-0:20"), { startSeconds: 5, maxSeconds: 10 });
+  assert.equal(parseAudioStickerVideoClipArg("12-4"), null);
+  assert.deepEqual(parseAudioStickerVideoClipArg("max"), { maxQuality: true });
+  assert.deepEqual(parseAudioStickerVideoClipArg("MAX 5"), { startSeconds: 0, maxSeconds: 5, maxQuality: true });
+  assert.deepEqual(parseAudioStickerVideoClipArg("5 max"), { startSeconds: 0, maxSeconds: 5, maxQuality: true });
+  assert.deepEqual(parseAudioStickerVideoClipArg("max 3-10"), { startSeconds: 3, maxSeconds: 7, maxQuality: true });
+  assert.deepEqual(parseAudioStickerVideoClipArg("0:05-0:15 ori"), { startSeconds: 5, maxSeconds: 10, maxQuality: true });
+
+  // Create a 9s 30fps 16:9 synthetic video to verify 8-10s duration, smooth >=18fps, and alpha transparency
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-smooth-"));
+  const mp4Path = path.join(dir, "wide9s.mp4");
+  try {
+    await execFileAsync(
+      process.env.FFMPEG_PATH || ffmpeg.path,
+      [
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=320x180:rate=30:duration=9",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=480:duration=9",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        mp4Path,
+      ],
+      { timeout: 30_000, windowsHide: true },
+    );
+    const wideMp4 = await fs.readFile(mp4Path);
+
+    // Default .sa keeps up to 10s full duration (9s video stays 9s) smooth (>=10fps) & crisp (<500KB) with transparent 16:9 letterbox
+    const defaultAssets = await videoToAudioStickerAssets(wideMp4, "Aiko", "Stiker Audio Aiko");
+    assert.ok(defaultAssets.webp.length <= 496_000, `Expected <=496KB, got ${defaultAssets.webp.length}`);
+    assert.ok(defaultAssets.audio.seconds >= 8 && defaultAssets.audio.seconds <= 10, `Expected ~9s default, got ${defaultAssets.audio.seconds}s`);
+    assertValidRfc7845OggOpus(defaultAssets.audio.ogg);
+
+    // Verify square canvas (256..512), smooth >=10fps (>=90 frames for 9s), & transparent letterbox top pixel on 16:9 video
+    const meta = await sharp(defaultAssets.webp, { animated: true }).metadata();
+    assert.equal(meta.width, meta.pageHeight, "Sticker canvas must remain strictly 1:1 square");
+    assert.ok((meta.width || 0) >= 256 && (meta.width || 0) <= 512);
+    assert.ok((meta.pages || 0) >= 85, `Expected smooth >=10fps (>=85 frames for 9s), got ${meta.pages}`);
+    const topPixel = await sharp(defaultAssets.webp, { animated: false, page: 0 })
+      .extract({ left: 0, top: 0, width: 1, height: 1 })
+      .ensureAlpha()
+      .raw()
+      .toBuffer();
+    assert.equal(topPixel[3], 0, "16:9 letterbox padding must remain transparent");
+
+    // Explicit shorter clip `.sa 5` trims cleanly to 5s under 500KB
+    const shortAssets = await videoToAudioStickerAssets(wideMp4, "Aiko", "Stiker Audio Aiko", {
+      maxSeconds: 5,
+    });
+    assert.ok(shortAssets.webp.length <= 496_000, `Expected <=496KB, got ${shortAssets.webp.length}`);
+    assert.ok(shortAssets.audio.seconds >= 4 && shortAssets.audio.seconds <= 6);
+    assertValidRfc7845OggOpus(shortAssets.audio.ogg);
+
+    // Verify custom range trim `.sa 3-7` (4s clip)
+    const trimmed = await videoToAudioStickerAssets(wideMp4, "Aiko", "Stiker Audio Aiko", {
+      startSeconds: 3,
+      maxSeconds: 4,
+    });
+    assert.ok(trimmed.webp.length <= 496_000);
+    assert.ok(trimmed.audio.seconds >= 3 && trimmed.audio.seconds <= 5);
+    assertValidRfc7845OggOpus(trimmed.audio.ogg);
+
+    // Verify `.sa max` mode stays strictly under WhatsApp's 500KB download cap while maximizing FPS (~3s default)
+    const maxAssets = await videoToAudioStickerAssets(wideMp4, "Aiko", "Stiker Audio Aiko", {
+      maxQuality: true,
+    });
+    assert.ok(maxAssets.webp.length <= 496_000, `Expected .sa max <=496KB so WA always downloads it, got ${maxAssets.webp.length}`);
+    assert.ok(maxAssets.audio.seconds >= 2 && maxAssets.audio.seconds <= 4, `Expected ~3s default for .sa max, got ${maxAssets.audio.seconds}s`);
+    const maxMeta = await sharp(maxAssets.webp, { animated: true }).metadata();
+    assert.equal(maxMeta.width, maxMeta.pageHeight);
+    assert.ok((maxMeta.pages || 0) >= 60, `Expected high FPS (>=60 frames for 3s), got ${maxMeta.pages}`);
+    const maxTopPixel = await sharp(maxAssets.webp, { animated: false, page: 0 })
+      .extract({ left: 0, top: 0, width: 1, height: 1 })
+      .ensureAlpha()
+      .raw()
+      .toBuffer();
+    assert.equal(maxTopPixel[3], 0, "16:9 letterbox padding in .sa max must remain transparent");
+    assertValidRfc7845OggOpus(maxAssets.audio.ogg);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

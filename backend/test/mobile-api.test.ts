@@ -1,0 +1,83 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { AddressInfo } from "node:net";
+import { EventEmitter, once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import WebSocket from "ws";
+import sharp from "sharp";
+import { Database } from "../src/db/database";
+import { WAConnection } from "../src/bot/connection";
+import { ownerAuth } from "../src/api/routes";
+import { createApiServer } from "../src/api/server";
+
+test("owner REST and WebSocket, image chat, owner ledger and WhatsApp claims", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "aiko-lite-test-"));
+  process.env.DAGET_STICKER_DIR = dir;
+  process.env.OWNER_NUMBER = "6281234567890";
+  process.env.WEB_SEARCH_ENABLED = "false";
+  let sawImage = false;
+  const llm = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const request = JSON.parse(Buffer.concat(chunks).toString());
+    sawImage ||= request.messages.some((m: any) => Array.isArray(m.content) &&
+      m.content.some((part: any) => part.image_url?.url.startsWith("data:image/jpeg;base64,")));
+    res.writeHead(200, {"Content-Type":"application/json"});
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({reply:"Halo juga", expression:"happy", mood_change:0, affection_change:0})}}],usage:{total_tokens:32}}));
+  }).listen(0, "127.0.0.1");
+  await once(llm, "listening");
+  process.env.DEEPSEEK_BASE_URL = process.env.VISION_BASE_URL = "http://127.0.0.1:" + (llm.address() as AddressInfo).port;
+  process.env.DEEPSEEK_API_KEY = process.env.VISION_API_KEY = "test-only";
+  const db = new Database(":memory:");
+  const group = "12345@g.us";
+  db.updateGroupSettings(group, {name:"Grup uji"});
+  const wa = {eventEmitter:new EventEmitter(), getStatus:()=>({connected:false,qrData:"test-qr"}), qrCode:"test-qr",getSock:()=>({requestPairingCode:async (phone:string)=>phone.slice(-8)})} as unknown as WAConnection;
+  const token = "x".repeat(32);
+  assert.throws(()=>ownerAuth(undefined));
+  const {server,wss} = createApiServer(db, wa, ownerAuth(token));
+  server.listen(0,"127.0.0.1"); await once(server,"listening");
+  const address = "127.0.0.1:"+ (server.address() as AddressInfo).port + "/api";
+  t.after(async ()=>{
+    for(const ws of wss.clients) ws.terminate();
+    wss.close();server.close();llm.close();db.close();
+    await rm(dir,{recursive:true,force:true});
+  });
+  async function call(path:string,method="GET",body?:unknown){
+    const res=await fetch("http://"+address+path,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const packet=await res.json();assert.equal(res.status,200,JSON.stringify(packet));return packet.data;
+  }
+  assert.equal((await fetch("http://"+address+"/daget")).status,401);
+  const denied=new WebSocket("ws://"+address+"/ws",{headers:{Authorization:"Bearer wrong"}});
+  assert.match(String((await once(denied,"error"))[0]),/401/);
+  const ws=new WebSocket("ws://"+address+"/ws",{headers:{Authorization:"Bearer "+token}});
+  assert.equal(JSON.parse(String((await once(ws,"message"))[0])).event,"status_update");
+  assert.match((await call("/status")).qrImage,/^data:image\/png/);
+  assert.equal((await call("/connection/pair","POST",{phone:"6281234567890"})).code,"34567890");
+  assert.equal((await call("/features","POST",{sticker:false})).sticker,false);
+  const photo=(await sharp({create:{width:4,height:4,channels:3,background:"pink"}}).png().toBuffer()).toString("base64");
+  await call("/chat","POST",{message:"halo"});
+  await call("/chat","POST",{message:"Apa ini?",imageBase64:photo});
+  assert.ok(sawImage);assert.equal((await call("/chat")).length,4);
+  await call("/chat","DELETE");assert.deepEqual(await call("/chat"),[]);
+  await call("/finance/budget","POST",{weeklyBudget:100000});
+  await call("/finance/expense","POST",{amount:5000,description:"Teh"});
+  assert.equal(db.getRecentExpenses("mobile-owner",1)[0].amount,5000);
+  const reminder=await call("/reminders","POST",{message:"Belajar",dueTime:Date.now()+60000});
+  assert.equal((await call("/reminders"))[0].targetChatId,"6281234567890@s.whatsapp.net");
+  await call("/reminders/"+reminder.id,"DELETE");
+  const created=await call("/daget/campaigns","POST",{title:"Jumat",groupId:group,maxSlots:1,links:["https://example.org/a"]});
+  const id=created.campaign.id;
+  assert.equal(db.claimDagetSlot(group,"member@lid","Dina").status,"claimed");
+  assert.equal((await call("/daget")).campaigns[0].claims[0].userName,"Dina");
+  await call("/daget/campaigns/"+id+"/slots","POST",{addSlots:2,extraLinks:["https://example.org/b"]});
+  assert.equal(db.getDagetCampaign(id)?.maxSlots,3);
+  await call("/daget/campaigns/"+id+"/close","POST");
+  assert.equal(db.getDagetCampaign(id)?.active,false);
+  await call("/daget/sticker","POST",{imageBase64:photo});
+  assert.equal((await call("/daget")).sticker.configured,true);
+  await call("/daget/sticker","DELETE");
+  assert.equal((await call("/daget")).sticker.configured,false);
+});
