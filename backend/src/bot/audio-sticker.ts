@@ -14,7 +14,7 @@ import {
   proto,
 } from "@whiskeysockets/baileys";
 import type { Database } from "../db/database";
-import { addExifMetadata, watermarkSticker } from "./sticker";
+import { addExifMetadata, watermarkSticker, StickerWatermarkSpec } from "./sticker";
 import { isAbortError, throwIfAborted } from "./cancel";
 
 const execFileAsync = promisify(execFile);
@@ -73,6 +73,7 @@ export interface PreparedStickerAudio {
 }
 
 export interface AudioStickerPayload {
+  watermark?: StickerWatermarkSpec;
   webp: Buffer;
   isAnimated: boolean;
   audio: PreparedStickerAudio;
@@ -1191,7 +1192,7 @@ export async function sendAudioSticker(
 
   // Distinguish audio variants of the same visual in WhatsApp's sticker cache.
   const stickerWebp = addExifMetadata(
-    payload.webp, "Aiko", "Stiker Audio Aiko",
+    payload.webp, payload.watermark?.packName ?? "Aiko", payload.watermark?.author ?? "Stiker Audio Aiko",
     createHash("sha256").update(payload.audio.ogg).digest("hex"),
   );
 

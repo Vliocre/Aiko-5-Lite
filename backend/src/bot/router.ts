@@ -183,6 +183,7 @@ import {
 import {
   AUDIO_STICKER_STATIC_MAX_SECONDS,
   AudioStickerPayload,
+  ExtendedStickerMessage,
   PreparedStickerAudio,
   getAudioStickerWireProfile,
   installAudioStickerProtoSupport,
@@ -3634,11 +3635,28 @@ export function setupRouter(
                     wmSpec.author,
                   );
                   throwIfAborted(wmTask.controller.signal, ".wm");
-                  await sock.sendMessage(
-                    chatId,
-                    isAnimatedWebpBuffer(sticker) ? { sticker, isAnimated: true } : { sticker },
-                    replyOptions,
-                  );
+                  const sourceSticker = targetContent.stickerMessage as ExtendedStickerMessage | undefined;
+                  if (sourceSticker?.audioMessage) {
+                    const sourceAudio = sourceSticker.audioMessage;
+                    const ogg = await downloadMediaBuffer(sourceAudio, "audio", MAX_MEDIA_BYTES, wmTask.controller.signal);
+                    throwIfAborted(wmTask.controller.signal, ".wm");
+                    await deliverAudioSticker(chatId, {
+                      webp: sticker,
+                      isAnimated: isAnimatedWebpBuffer(sticker),
+                      watermark: wmSpec,
+                      audio: {
+                        ogg,
+                        seconds: sourceAudio.seconds ?? 1,
+                        waveform: sourceAudio.waveform ?? new Uint8Array(),
+                      },
+                    }, replyOptions);
+                  } else {
+                    await sock.sendMessage(
+                      chatId,
+                      isAnimatedWebpBuffer(sticker) ? { sticker, isAnimated: true } : { sticker },
+                      replyOptions,
+                    );
+                  }
                 } catch (wmErr) {
                   if (wmQuota) {
                     refundGroupFeatureQuota(db, wmQuota, {

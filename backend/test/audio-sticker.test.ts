@@ -479,7 +479,8 @@ test("sendAudioSticker waits for encrypted media temp files to flush before uplo
   const payload = await videoToAudioStickerAssets(mp4WithSound, "Aiko", "Stiker Audio Aiko");
   assertValidRfc7845OggOpus(payload.audio.ogg);
 
-  const taggedWebp = addExifMetadata(payload.webp, "Aiko", "Stiker Audio Aiko", createHash("sha256").update(payload.audio.ogg).digest("hex"));
+  payload.watermark = { packName: "Gia", author: "" };
+  const taggedWebp = addExifMetadata(payload.webp, "Gia", "", createHash("sha256").update(payload.audio.ogg).digest("hex"));
   const expectedStickerEnc = (Math.floor(taggedWebp.length / 16) + 1) * 16 + 10;
   const expectedAudioEnc = (Math.floor(payload.audio.ogg.length / 16) + 1) * 16 + 10;
   const uploadedSizes: Record<string, number> = {};
@@ -511,6 +512,11 @@ test("sendAudioSticker waits for encrypted media temp files to flush before uplo
   assert.equal(decodedInfo.wrapped134, true);
   assert.equal(Number(decodedInfo.audioMessage.fileLength), payload.audio.ogg.length);
   const originalHash = Buffer.from(decodedInfo.stickerMessage.fileSha256!);
+  assert.deepEqual(originalHash, createHash("sha256").update(taggedWebp).digest());
+  assert.ok(taggedWebp.includes(Buffer.from('"sticker-pack-name":"Gia"')));
+  assert.ok(!taggedWebp.includes(Buffer.from("aiko-audio-sha256")));
+  assert.ok(taggedWebp.includes(Buffer.from(".audio.")));
+
   await sendAudioSticker(mockSock, "6282222222222@s.whatsapp.net", payload);
   const repeated = extractAudioStickerInfo(relayedMessage!);
   assert.deepEqual(Buffer.from(repeated!.stickerMessage.fileSha256!), originalHash);
@@ -621,4 +627,61 @@ test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth
   } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+
+test("wm and swm preserve audio and custom name on wrapped and direct audio stickers", async () => {
+  const db = new Database(":memory:");
+  db.setSetting("features:owner_only", false);
+  let handler: (event: any) => Promise<void> = async () => {};
+  const delivered: AudioStickerPayload[] = [];
+  const replies: any[] = [];
+  const downloads: string[] = [];
+  const webp = await sharp({create:{width:512,height:512,channels:3,background:"pink"}}).webp().toBuffer();
+  const audioBytes = Buffer.from("original audio bytes");
+  let failDownload = false;
+  const sock = {
+    user: { id: "6281111111111@s.whatsapp.net" },
+    ev: { on: (_event: string, fn: typeof handler) => { handler = fn; } },
+    sendMessage: async (_jid: string, message: any) => { replies.push(message); },
+    sendPresenceUpdate: async () => {},
+  } as unknown as WASocket;
+  setupRouter(sock, db, undefined, undefined, undefined, undefined, undefined, undefined,
+    async (_message, name, author) => addExifMetadata(webp, name, author),
+    async (_jid, payload) => { delivered.push(payload); return "sent"; },
+    async (_media, kind) => {
+      downloads.push(kind);
+      if (failDownload) throw new Error("Audio unavailable");
+      return audioBytes;
+    },
+  );
+  try {
+    const sticker = { mimetype: "image/webp", audioMessage: { seconds: 7, waveform: new Uint8Array([1,2]), mimetype: "audio/ogg; codecs=opus" } };
+    for (const [i, command] of [".wm Gia", ".swm Gia"].entries()) {
+      await handler({type:"notify",messages:[{
+        key:{remoteJid:"6282222222222@s.whatsapp.net",id:"wm-audio-"+i},
+        message:{extendedTextMessage:{text:command,contextInfo:{quotedMessage:i===0
+          ? {stickerMessage:sticker}
+          : {audioStickerMessage:{message:{stickerMessage:sticker}}}}}},
+      }]});
+    }
+    assert.equal(delivered.length, 2);
+    assert.equal(replies.filter(reply => reply.sticker).length, 0);
+    for (const payload of delivered) {
+      assert.deepEqual(payload.audio.ogg, audioBytes);
+      assert.equal(payload.audio.seconds, 7);
+      assert.deepEqual(payload.audio.waveform, new Uint8Array([1,2]));
+      assert.deepEqual(payload.watermark, {packName:"Gia",author:""});
+      assert.ok(payload.webp.includes(Buffer.from('"sticker-pack-name":"Gia"')));
+    }
+    assert.deepEqual(downloads, ["audio", "audio"]);
+    failDownload = true;
+    await handler({type:"notify",messages:[{
+      key:{remoteJid:"6282222222222@s.whatsapp.net",id:"wm-audio-failed"},
+      message:{extendedTextMessage:{text:".swm Gia",contextInfo:{quotedMessage:{stickerMessage:sticker}}}},
+    }]});
+    assert.equal(delivered.length, 2);
+    assert.equal(replies.filter(reply => reply.sticker).length, 0);
+    assert.ok(replies.some(reply => /Gagal mengganti watermark/.test(reply.text || "")));
+  } finally { db.close(); }
 });

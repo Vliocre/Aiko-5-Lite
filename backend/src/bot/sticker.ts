@@ -95,10 +95,9 @@ export function addExifMetadata(
           .slice(0, 12)}`;
 
     const json = {
-      "sticker-pack-id": packId,
+      "sticker-pack-id": audioSha256 ? `${packId}.audio.${audioSha256}` : packId,
       "sticker-pack-name": packName,
       "sticker-pack-publisher": author,
-      ...(audioSha256 ? { "aiko-audio-sha256": audioSha256 } : {}),
       emojis: ["🌸", "💖"],
     };
 
