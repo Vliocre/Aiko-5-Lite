@@ -184,6 +184,7 @@ import {
   AUDIO_STICKER_STATIC_MAX_SECONDS,
   AudioStickerPayload,
   ExtendedStickerMessage,
+  findSentAudioSticker,
   PreparedStickerAudio,
   getAudioStickerWireProfile,
   installAudioStickerProtoSupport,
@@ -855,7 +856,8 @@ export function setupRouter(
         if (contextInfo?.quotedMessage) {
           observeIncomingAudioSticker(db, contextInfo.quotedMessage);
         }
-        const quotedSticker = unwrapStickerMessage(quoted || contextInfo?.quotedMessage);
+        const quotedSticker = findSentAudioSticker(db, chatId, contextInfo?.stanzaId)
+          || unwrapStickerMessage(quoted || contextInfo?.quotedMessage);
 
         // Detect media (direct or quoted)
         const directImage = msg.imageMessage;

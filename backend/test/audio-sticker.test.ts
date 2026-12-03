@@ -14,6 +14,8 @@ import { Database } from "../src/db/database";
 import { setupRouter } from "../src/bot/router";
 import {
   AudioStickerPayload,
+  rememberSentAudioSticker,
+  findSentAudioSticker,
   ExtendedMessage,
   buildAudioStickerProtoMessage,
   extractAudioStickerInfo,
@@ -474,7 +476,9 @@ test("transcodeToStickerOpus emits strictly RFC 7845 compliant OGG Opus granules
   }
 });
 
-test("sendAudioSticker waits for encrypted media temp files to flush before uploading", async () => {
+test("sendAudioSticker waits for encrypted media temp files to flush before uploading", async t => {
+  const savedDb = new Database(":memory:");
+  t.after(() => savedDb.close());
   const mp4WithSound = await makeSyntheticMp4(true);
   const payload = await videoToAudioStickerAssets(mp4WithSound, "Aiko", "Stiker Audio Aiko");
   assertValidRfc7845OggOpus(payload.audio.ogg);
@@ -501,7 +505,10 @@ test("sendAudioSticker waits for encrypted media temp files to flush before uplo
     },
   } as unknown as WASocket;
 
-  const msgId = await sendAudioSticker(mockSock, "6282222222222@s.whatsapp.net", payload);
+  const msgId = await sendAudioSticker(mockSock, "6282222222222@s.whatsapp.net", payload, { db: savedDb });
+  const cachedSticker = findSentAudioSticker(savedDb, "6282222222222@s.whatsapp.net", msgId);
+  assert.ok(cachedSticker?.audioMessage?.mediaKey?.length);
+  assert.equal(findSentAudioSticker(savedDb, "other@g.us", msgId), undefined);
   assert.ok(msgId.length > 0);
   assert.equal(uploadedSizes.sticker, expectedStickerEnc);
   assert.equal(uploadedSizes.audio, expectedAudioEnc);
@@ -657,31 +664,61 @@ test("wm and swm preserve audio and custom name on wrapped and direct audio stic
   );
   try {
     const sticker = { mimetype: "image/webp", audioMessage: { seconds: 7, waveform: new Uint8Array([1,2]), mimetype: "audio/ogg; codecs=opus" } };
-    for (const [i, command] of [".wm Gia", ".swm Gia"].entries()) {
+    rememberSentAudioSticker(db, "6282222222222@s.whatsapp.net", "original-sound-sticker", {stickerMessage:sticker} as ExtendedMessage);
+    for (const [i, command] of [".wm Gia", ".swm Gia", ".swm Gia"].entries()) {
       await handler({type:"notify",messages:[{
         key:{remoteJid:"6282222222222@s.whatsapp.net",id:"wm-audio-"+i},
-        message:{extendedTextMessage:{text:command,contextInfo:{quotedMessage:i===0
-          ? {stickerMessage:sticker}
-          : {audioStickerMessage:{message:{stickerMessage:sticker}}}}}},
+        message:{extendedTextMessage:{text:command,contextInfo:{
+          stanzaId:i===2 ? "original-sound-sticker" : undefined,
+          quotedMessage:i===0 ? {stickerMessage:sticker}
+            : i===1 ? {audioStickerMessage:{message:{stickerMessage:sticker}}}
+            : {stickerMessage:{mimetype:"image/webp"}},
+        }}},
       }]});
     }
-    assert.equal(delivered.length, 2);
+    assert.equal(delivered.length, 3);
     assert.equal(replies.filter(reply => reply.sticker).length, 0);
     for (const payload of delivered) {
       assert.deepEqual(payload.audio.ogg, audioBytes);
       assert.equal(payload.audio.seconds, 7);
-      assert.deepEqual(payload.audio.waveform, new Uint8Array([1,2]));
+      assert.deepEqual(Array.from(payload.audio.waveform), [1, 2]);
       assert.deepEqual(payload.watermark, {packName:"Gia",author:""});
       assert.ok(payload.webp.includes(Buffer.from('"sticker-pack-name":"Gia"')));
     }
-    assert.deepEqual(downloads, ["audio", "audio"]);
+    assert.deepEqual(downloads, ["audio", "audio", "audio"]);
     failDownload = true;
     await handler({type:"notify",messages:[{
       key:{remoteJid:"6282222222222@s.whatsapp.net",id:"wm-audio-failed"},
       message:{extendedTextMessage:{text:".swm Gia",contextInfo:{quotedMessage:{stickerMessage:sticker}}}},
     }]});
-    assert.equal(delivered.length, 2);
+    assert.equal(delivered.length, 3);
     assert.equal(replies.filter(reply => reply.sticker).length, 0);
     assert.ok(replies.some(reply => /Gagal mengganti watermark/.test(reply.text || "")));
   } finally { db.close(); }
+});
+
+
+test("sent audio sticker descriptors survive database reopen and stay scoped to the original chat", async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sticker-cache-"));
+  const filename = path.join(folder, "aiko.db");
+  const source: ExtendedMessage = {
+    stickerMessage: {
+      mimetype: "image/webp",
+      contextInfo: { quotedMessage: { conversation: "private quote" } },
+      audioMessage: { mediaKey: Buffer.from([3, 4, 5]), directPath: "/audio/source", seconds: 7 },
+    },
+  };
+  try {
+    const db = new Database(filename);
+    rememberSentAudioSticker(db, "original@g.us", "message-id", source);
+    db.close();
+    const reopened = new Database(filename);
+    try {
+      const sticker = findSentAudioSticker(reopened, "original@g.us", "message-id");
+      assert.deepEqual(Buffer.from(sticker!.audioMessage!.mediaKey!), Buffer.from([3, 4, 5]));
+      assert.equal(sticker!.audioMessage!.directPath, "/audio/source");
+      assert.equal(sticker!.contextInfo, null);
+      assert.equal(findSentAudioSticker(reopened, "different@g.us", "message-id"), undefined);
+    } finally { reopened.close(); }
+  } finally { await fs.rm(folder, { recursive: true, force: true }); }
 });

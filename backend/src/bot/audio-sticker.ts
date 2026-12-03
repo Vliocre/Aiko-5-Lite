@@ -81,6 +81,41 @@ export interface AudioStickerPayload {
   emojis?: string;
 }
 
+interface SentAudioSticker {
+  chatId: string;
+  messageId: string;
+  messageBase64: string;
+}
+const SENT_AUDIO_STICKERS_KEY = "audio_sticker:sent_messages";
+
+export function rememberSentAudioSticker(db: Database, chatId: string, messageId: string, message: proto.IMessage): void {
+  const info = extractAudioStickerInfo(message);
+  if (!info) return;
+  const saved = db.getSetting<SentAudioSticker[]>(SENT_AUDIO_STICKERS_KEY, []);
+  const content: ExtendedMessage = {
+    stickerMessage: { ...info.stickerMessage, contextInfo: undefined },
+  };
+  const record = {
+    chatId, messageId,
+    messageBase64: Buffer.from(proto.Message.encode(content).finish()).toString("base64"),
+  };
+  db.setSetting(SENT_AUDIO_STICKERS_KEY, [
+    ...saved.filter(item => item.chatId !== chatId || item.messageId !== messageId), record,
+  ].slice(-200));
+}
+
+export function findSentAudioSticker(db: Database, chatId: string, messageId?: string | null): ExtendedStickerMessage | undefined {
+  if (!messageId) return undefined;
+  const saved = db.getSetting<SentAudioSticker[]>(SENT_AUDIO_STICKERS_KEY, []);
+  const record = saved.find(item => item.chatId === chatId && item.messageId === messageId);
+  if (!record) return undefined;
+  try {
+    return extractAudioStickerInfo(proto.Message.decode(Buffer.from(record.messageBase64, "base64")))?.stickerMessage;
+  } catch {
+    return undefined;
+  }
+}
+
 let protoPatched = false;
 
 /**
@@ -1275,6 +1310,7 @@ export async function sendAudioSticker(
   await sock.relayMessage(chatId, waMessage as proto.IMessage, {
     messageId: msgId,
   });
+  if (opts?.db) rememberSentAudioSticker(opts.db, chatId, msgId, waMessage);
   return msgId;
 }
 
