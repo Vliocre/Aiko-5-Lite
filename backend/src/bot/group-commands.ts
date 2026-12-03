@@ -58,7 +58,7 @@ const menuTopics = [
       "*Stiker Audio (Bersuara)*\nKirim/balas video dengan `.sa` (hingga 10 detik tajam 512x512 <500KB + suaranya; pakai `.sa max` untuk prioritas FPS tertinggi ~3 detik tetap <500KB, atau potong `.sa 5` / `.sa 5-15`), balas VN/audio dengan `.sa` dulu lalu balas foto/stiker dengan `.sa`.",
       "*Stiker ke Gambar PNG*\nBalas stiker dengan `.toimg` untuk mengubah stiker menjadi gambar PNG.",
       "*Ubah Rasio 1:1*\nKirim/balas foto atau video (maks. 60 detik) dengan `.rr` untuk crop tengah 1:1, atau pakai `.rr blur`, `.rr fit`, `.rr putih`, `.rr stretch`.",
-      "*Watermark Stiker*\nBalas stiker/foto/video dengan `.wm kira` untuk mengubah nama stiker menjadi `kira | Milik kira` (atau `.wm Nama Pack | Author`).",
+      "*Watermark Stiker*\nBalas stiker/foto/video dengan `.wm kira` untuk mengubah nama stiker menjadi `kira` (atau `.wm Nama Pack | Author`).",
       "*Tulis di stikernya*\nBalas foto atau stiker dengan `.caption DAUD`. Untuk tulisan di atas dan bawah, pakai `.caption PAGI | SORE`.",
       "`.sticker` dan `.stiker` juga bisa dipakai untuk `.s`.",
     ],

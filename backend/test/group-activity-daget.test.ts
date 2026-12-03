@@ -933,7 +933,7 @@ test(".toimg converts WebP stickers to PNG, shares media quota with .s for membe
   }
 });
 
-test(".wm retags stickers as '<name> | Milik <name>', enforces shared media quota for members, and refunds on error", async () => {
+test(".wm retags stickers with a single name, enforces shared media quota for members, and refunds on error", async () => {
   const db = new Database(":memory:");
   const groupId = "group@g.us";
   const nowMs = Date.now();
@@ -1079,13 +1079,13 @@ test(".wm retags stickers as '<name> | Milik <name>', enforces shared media quot
     assert.match(denied[0].text || "", /Rakyat Jelata.*0x\/hari/s);
     assert.equal(wmCalls.length, 0);
 
-    // 4. Prajurit replies to sticker with ".wm kira" -> sticker tagged "kira" / "Milik kira"
-    const ok = await sendWm("m2@lid", "628702@s.whatsapp.net", ".wm kira", true);
+    // 4. Prajurit replies to sticker with ".wm kira" -> sticker tagged with only "kira"
+    const ok = await sendWm("m2@lid", "628702@s.whatsapp.net", ".swm kira", true);
     assert.equal(ok.length, 1);
     assert.ok(Buffer.isBuffer(ok[0].sticker));
     assert.ok(ok[0].sticker!.includes(Buffer.from('"sticker-pack-name":"kira"')));
-    assert.ok(ok[0].sticker!.includes(Buffer.from('"sticker-pack-publisher":"Milik kira"')));
-    assert.deepEqual(wmCalls[0], { packName: "kira", author: "Milik kira" });
+    assert.ok(ok[0].sticker!.includes(Buffer.from('"sticker-pack-publisher":""')));
+    assert.deepEqual(wmCalls[0], { packName: "kira", author: "" });
     assert.equal(db.getGroupDailyQuotaUsage(groupId, "628702@s.whatsapp.net", wib.dateKey).mediaUsed, 1);
 
     // 5. Failed .wm automatically refunds quota (mediaUsed stays 1)

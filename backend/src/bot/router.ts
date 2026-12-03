@@ -3575,7 +3575,7 @@ export function setupRouter(
                   await sock.sendMessage(
                     chatId,
                     {
-                      text: "Masukkan nama watermark stikernya ya!\nContoh:\n• Balas stiker/foto dengan *.wm kira* (hasil: `kira | Milik kira`)\n• Atau custom pack & author: *.wm Nama Pack | Author*",
+                      text: "Masukkan nama watermark stikernya ya!\nContoh:\n• Balas stiker/foto dengan *.wm kira* (hasil: `kira`)\n• Atau custom pack & author: *.wm Nama Pack | Author*",
                     },
                     replyOptions,
                   );

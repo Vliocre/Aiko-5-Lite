@@ -45,7 +45,7 @@ export interface StickerWatermarkSpec {
 /**
  * Parses `.wm` argument text into WhatsApp sticker pack name & publisher (author).
  * Examples:
- * - "kira" -> { packName: "kira", author: "Milik kira" }
+ * - "kira" -> { packName: "kira", author: "" }
  * - "kira | Aiko" -> { packName: "kira", author: "Aiko" }
  */
 export function parseStickerWatermark(rawInput: string): StickerWatermarkSpec | null {
@@ -60,10 +60,10 @@ export function parseStickerWatermark(rawInput: string): StickerWatermarkSpec | 
     const left = cleaned.slice(0, pipeIdx).trim();
     const right = cleaned.slice(pipeIdx + 1).trim();
     packName = left || right;
-    author = right || `Milik ${packName}`;
+    author = right;
   } else {
     packName = cleaned;
-    author = `Milik ${cleaned}`;
+    author = "";
   }
 
   packName = packName.slice(0, 60).trim();

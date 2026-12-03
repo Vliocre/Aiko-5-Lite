@@ -158,10 +158,10 @@ test("captionSticker overlays meme text and outputs 512x512 WebP sticker with EX
 });
 
 test("parseStickerWatermark & watermarkSticker replace EXIF cleanly on static and animated WebP without duplicating EXIF chunks", async () => {
-  assert.deepEqual(parseStickerWatermark("kira"), { packName: "kira", author: "Milik kira" });
-  assert.deepEqual(parseStickerWatermark("  kira   "), { packName: "kira", author: "Milik kira" });
+  assert.deepEqual(parseStickerWatermark("kira"), { packName: "kira", author: "" });
+  assert.deepEqual(parseStickerWatermark("  kira   "), { packName: "kira", author: "" });
   assert.deepEqual(parseStickerWatermark("kira | Aiko Pack"), { packName: "kira", author: "Aiko Pack" });
-  assert.deepEqual(parseStickerWatermark("kira |"), { packName: "kira", author: "Milik kira" });
+  assert.deepEqual(parseStickerWatermark("kira |"), { packName: "kira", author: "" });
   assert.equal(parseStickerWatermark("   "), null);
 
   // 1. Static sticker originally tagged as Aiko / Stiker Aiko -> replaced cleanly with kira / Milik kira
@@ -172,6 +172,12 @@ test("parseStickerWatermark & watermarkSticker replace EXIF cleanly on static an
     .toBuffer();
   const originalSticker = await imageToSticker(srcImg);
   const originalSnapshot = Buffer.from(originalSticker);
+  const spec = parseStickerWatermark("Gia")!;
+  const singleName = await watermarkSticker(originalSticker, spec.packName, spec.author);
+  assert.ok(singleName.includes(Buffer.from('"sticker-pack-name":"Gia"')));
+  assert.ok(singleName.includes(Buffer.from('"sticker-pack-publisher":""')));
+  assert.ok(!singleName.includes(Buffer.from("Milik Gia")));
+
   assert.ok(originalSticker.includes(Buffer.from('"sticker-pack-publisher":"Stiker Aiko"')));
 
   const retagged = await watermarkSticker(originalSticker, "kira", "Milik kira");
