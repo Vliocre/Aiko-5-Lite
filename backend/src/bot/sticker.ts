@@ -80,6 +80,7 @@ export function addExifMetadata(
   webpBuffer: Buffer,
   packName: string = "Aiko",
   author: string = "Stiker Aiko",
+  audioSha256?: string,
 ): Buffer {
   try {
     const isDefaultPack =
@@ -97,6 +98,7 @@ export function addExifMetadata(
       "sticker-pack-id": packId,
       "sticker-pack-name": packName,
       "sticker-pack-publisher": author,
+      ...(audioSha256 ? { "aiko-audio-sha256": audioSha256 } : {}),
       emojis: ["🌸", "💖"],
     };
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -1188,6 +1189,12 @@ export async function sendAudioSticker(
     throw new Error("Koneksi upload media WhatsApp belum siap.");
   }
 
+  // Distinguish audio variants of the same visual in WhatsApp's sticker cache.
+  const stickerWebp = addExifMetadata(
+    payload.webp, "Aiko", "Stiker Audio Aiko",
+    createHash("sha256").update(payload.audio.ogg).digest("hex"),
+  );
+
   const audioUploadContent: Record<string, unknown> = {
     audio: payload.audio.ogg,
     mimetype: profile.audioMimetype,
@@ -1219,7 +1226,7 @@ export async function sendAudioSticker(
   const safeUpload = async (filePath: string, uploadOpts: any) => {
     const plainBytes =
       uploadOpts?.mediaType === "sticker"
-        ? payload.webp.length
+        ? stickerWebp.length
         : payload.audio.ogg.length;
     await waitForFlushedFile(filePath, expectedUploadSize(plainBytes, filePath));
     return upload(filePath, uploadOpts);
@@ -1227,7 +1234,7 @@ export async function sendAudioSticker(
 
   const [stickerPrepared, audioPrepared] = await Promise.all([
     prepareWAMessageMedia(
-      { sticker: payload.webp },
+      { sticker: stickerWebp },
       { upload: safeUpload, jid: chatId },
     ),
     prepareWAMessageMedia(

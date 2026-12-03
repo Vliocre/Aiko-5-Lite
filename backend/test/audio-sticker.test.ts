@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { addExifMetadata } from "../src/bot/sticker";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -477,7 +479,8 @@ test("sendAudioSticker waits for encrypted media temp files to flush before uplo
   const payload = await videoToAudioStickerAssets(mp4WithSound, "Aiko", "Stiker Audio Aiko");
   assertValidRfc7845OggOpus(payload.audio.ogg);
 
-  const expectedStickerEnc = (Math.floor(payload.webp.length / 16) + 1) * 16 + 10;
+  const taggedWebp = addExifMetadata(payload.webp, "Aiko", "Stiker Audio Aiko", createHash("sha256").update(payload.audio.ogg).digest("hex"));
+  const expectedStickerEnc = (Math.floor(taggedWebp.length / 16) + 1) * 16 + 10;
   const expectedAudioEnc = (Math.floor(payload.audio.ogg.length / 16) + 1) * 16 + 10;
   const uploadedSizes: Record<string, number> = {};
   let relayedMessage: ExtendedMessage | null = null;
@@ -507,6 +510,16 @@ test("sendAudioSticker waits for encrypted media temp files to flush before uplo
   assert.ok(decodedInfo);
   assert.equal(decodedInfo.wrapped134, true);
   assert.equal(Number(decodedInfo.audioMessage.fileLength), payload.audio.ogg.length);
+  const originalHash = Buffer.from(decodedInfo.stickerMessage.fileSha256!);
+  await sendAudioSticker(mockSock, "6282222222222@s.whatsapp.net", payload);
+  const repeated = extractAudioStickerInfo(relayedMessage!);
+  assert.deepEqual(Buffer.from(repeated!.stickerMessage.fileSha256!), originalHash);
+
+  const differentAudio = await transcodeToStickerOpus(payload.audio.ogg, 1, "ogg");
+  await sendAudioSticker(mockSock, "6282222222222@s.whatsapp.net", { ...payload, audio: differentAudio });
+  const variant = extractAudioStickerInfo(relayedMessage!);
+  assert.notDeepEqual(Buffer.from(variant!.stickerMessage.fileSha256!), originalHash);
+
 });
 
 test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth 8-10s clips, custom trim ranges, and non-square transparency", async () => {
