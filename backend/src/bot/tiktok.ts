@@ -674,11 +674,19 @@ export async function enhanceVideoForHdStatus(
     if (!probe) throw new Error("Format video tidak terbaca.");
 
     const plan = computeHdStatusVideoPlan(probe);
+    const preserveVideoStream =
+      probe.videoCodec === "h264" && probe.pixelFormat === "yuv420p" &&
+      (probe.sarNum ?? 1) === (probe.sarDen ?? 1) && !probe.rotation &&
+      probe.width === plan.width && probe.height === plan.height &&
+      probe.fps !== null && Math.abs(probe.fps - plan.fps) < 0.01;
+    if (preserveVideoStream) plan.estimatedSeconds = 5;
     throwIfAborted(signal);
     if (options?.onPlanReady && !signal?.aborted) {
       await Promise.resolve(options.onPlanReady(plan)).catch(() => {});
     }
     throwIfAborted(signal);
+    // Compatible source streams retain their detail and avoid expensive HD re-encoding.
+    if (preserveVideoStream) return normalizeVideoForWhatsApp(videoBuffer, { signal });
     const hasAudio = Boolean(probe.audioCodec);
 
     const vf = [

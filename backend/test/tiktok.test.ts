@@ -324,3 +324,39 @@ test("enhanceVideoForHdStatus bakes anamorphic SAR 3:4 & 90° rotation into upri
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+
+test("HD Status keeps compatible 1080p60 video bitstreams instead of re-encoding", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-hd-copy-"));
+  const input = path.join(directory, "input.mp4");
+  const output = path.join(directory, "output.mp4");
+  const binary = process.env.FFMPEG_PATH || ffmpeg.path;
+  try {
+    await runExec(binary, [
+      "-nostdin", "-y", "-f", "lavfi", "-i", "color=c=blue:size=1080x1920:rate=60:duration=1",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", input,
+    ], {timeout:30000, windowsHide:true});
+    const bytes = await fs.readFile(input);
+    let eta = 0;
+    const result = await enhanceVideoForHdStatus(bytes, {
+      onPlanReady: plan => {
+        assert.equal(plan.width, 1080);
+        assert.equal(plan.height, 1920);
+        assert.equal(plan.fps, 60);
+        eta = plan.estimatedSeconds;
+      },
+    });
+    await fs.writeFile(output, result);
+    assert.ok(eta <= 10);
+    assert.equal(isMp4FaststartClean(result), true);
+    async function videoHash(file: string) {
+      const {stdout} = await runExec(binary, [
+        "-nostdin", "-i", file, "-map", "0:v:0", "-c:v", "copy", "-f", "hash", "-hash", "sha256", "-",
+      ], {timeout:15000, windowsHide:true});
+      return stdout.trim();
+    }
+    assert.equal(await videoHash(input), await videoHash(output));
+  } finally {
+    await fs.rm(directory, {recursive:true, force:true});
+  }
+});
