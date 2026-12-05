@@ -5,6 +5,7 @@ import { Database } from "../src/db/database";
 import { setupRouter } from "../src/bot/router";
 import { setActiveWhatsAppModel } from "../src/models";
 import {
+  DEFAULT_TOXIC_WORDS,
   addCustomToxicWord,
   detectToxicWord,
   getActiveToxicWords,
@@ -235,9 +236,21 @@ test("router enforces Aiko 5 Sakura anti-toxic delete/warn/kick modes, admin exe
     // Admin custom word commands (.addtoxic, .listtoxic, .deltoxic)
     const addRes = await sendMsg(".addtoxic katabaru", "admin@lid");
     assert.match(addRes.outgoing[0].text || "", /k\*\*\*\*u/);
-    const listRes = await sendMsg(".listtoxic", "admin@lid");
-    assert.match(listRes.outgoing[0].text || "", /Filter Anti-Toxic/);
-    assert.match(listRes.outgoing[0].text || "", /k\*\*\*\*u/);
+    await sendMsg(".deltoxic bego", "admin@lid");
+    db.setSetting("features:group_moderation_only", true);
+    for (const command of [".toxiclist", ".listtoxic"]) {
+      const listRes = await sendMsg(command, "admin@lid");
+      const text = listRes.outgoing.find(item => item.text)?.text || "";
+      assert.match(text, /Filter Anti-Toxic/);
+      assert.match(text, /Kata tambahan grup \(1\)/);
+      assert.ok(text.split("\n").includes("- katabaru"));
+      for (const word of DEFAULT_TOXIC_WORDS) {
+        assert.ok(text.split("\n").includes(`- ${word}${word === "bego" ? " (dikecualikan)" : ""}`), word);
+      }
+      assert.ok(text.includes(`Total ${getActiveToxicWords(db, groupId).length} kata aktif`));
+      assert.ok(!text.includes("*"));
+    }
+    db.setSetting("features:group_moderation_only", false);
     const delRes = await sendMsg(".deltoxic katabaru", "admin@lid");
     assert.match(delRes.outgoing[0].text || "", /berhasil dihapus/);
 

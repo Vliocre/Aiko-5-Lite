@@ -557,7 +557,7 @@ export function setupRouter(
   const multiBubbleCooldown = new Map<string, number>();
   const adminGroupCommands = new Set([
     "aichat", "settutup", "setbuka", "setwarn", "welcome", "setwelcome", "antilink", "setantilink",
-    "antitoxic", "setantitoxic", "addtoxic", "deltoxic", "listtoxic", "setdagetsticker",
+    "antitoxic", "setantitoxic", "addtoxic", "deltoxic", "listtoxic", "toxiclist", "setdagetsticker",
     "rankmode", "setranks", "announceweek", "announcemonth", "resetrank", "quotamode",
     "allowlink", "izinkanlink", "passlink", "revokelink", "batallink", "del", "delete", "hapus",
     "buka", "tutup", "warn", "delwarn", "hapuswarn",
@@ -565,7 +565,7 @@ export function setupRouter(
   const handleRoleplay = privateRoleplay(db);
   const moderationOnlyCommands = new Set([
     "settutup", "setbuka", "setwarn", "welcome", "setwelcome", "antilink", "setantilink",
-    "antitoxic", "setantitoxic", "addtoxic", "deltoxic", "listtoxic",
+    "antitoxic", "setantitoxic", "addtoxic", "deltoxic", "listtoxic", "toxiclist",
     "allowlink", "izinkanlink", "passlink", "revokelink", "batallink",
     "del", "delete", "hapus", "buka", "tutup", "warn", "cekwarn", "delwarn", "hapuswarn",
     "report", "reports", "listreport", "cekreport",
@@ -2596,6 +2596,7 @@ export function setupRouter(
               );
               continue;
             }
+            case "toxiclist":
             case "listtoxic": {
               if (!isGroup) {
                 await sock.sendMessage(
@@ -2618,17 +2619,21 @@ export function setupRouter(
               const mode = getAntiToxicMode(db, chatId);
               const custom = getCustomToxicWords(db, chatId);
               const ignored = getIgnoredToxicWords(db, chatId);
-              const activeCount = getActiveToxicWords(db, chatId).length;
+              const active = new Set(getActiveToxicWords(db, chatId));
+              const ignoredSet = new Set(ignored);
+              const listWord = (word: string) =>
+                `- ${word}${ignoredSet.has(word) ? " (dikecualikan)" : ""}`;
               const lines = [
-                `🛡️ *Filter Anti-Toxic Grup (Aiko 5 Sakura)*`,
-                `Status: *${enabled ? "AKTIF" : "NONAKTIF"}* · Mode: *${mode.toUpperCase()}*`,
-                `Total aktif: *${activeCount} kata* (bawaan: ${DEFAULT_TOXIC_WORDS.length - ignored.length}, kustom: ${custom.length})`,
-                custom.length > 0
-                  ? `Kata kustom: ${custom.map(maskToxicWord).join(", ")}`
-                  : "Kata kustom: belum ada (`.addtoxic <kata>`)",
-                ...(ignored.length > 0
-                  ? [`Dikecualikan: ${ignored.map(maskToxicWord).join(", ")}`]
-                  : []),
+                "Filter Anti-Toxic Grup (Aiko 5 Sakura)",
+                `Status ${enabled ? "AKTIF" : "NONAKTIF"} ? Mode ${mode.toUpperCase()}`,
+                `Total ${active.size} kata aktif`,
+                "",
+                `Kata bawaan (${DEFAULT_TOXIC_WORDS.length})`,
+                ...DEFAULT_TOXIC_WORDS.map(listWord),
+                "",
+                `Kata tambahan grup (${custom.length})`,
+                ...(custom.length ? custom.map(listWord) : ["Belum ada. Gunakan .addtoxic <kata> untuk menambahkan."]),
+                ...(ignored.length ? ["", "Kata bertanda (dikecualikan) tidak masuk filter aktif."] : []),
               ];
               await sock.sendMessage(chatId, { text: lines.join("\n") }, replyOptions);
               continue;
