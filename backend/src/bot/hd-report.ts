@@ -102,7 +102,7 @@ export function extractSupportedMediaUrlFromArgs(args: string[]): {
   return {
     url: foundUrl,
     platform: foundPlatform,
-    note: noteParts.join(" ").trim().slice(0, 300),
+    note: noteParts.join(" ").trim(),
   };
 }
 
@@ -288,7 +288,8 @@ export function saveHdQualityReport(
         r.reporterId === input.reporterId &&
         now - r.createdAt <= DUPLICATE_COOLDOWN_MS &&
         (r.sourceUrl || "") === (input.sourceUrl || "") &&
-        r.command === input.command
+        r.command === input.command &&
+        (input.command !== ".report" || (r.note || "") === (input.note || ""))
       ) {
         return { status: "duplicate", existing: r };
       }
@@ -341,6 +342,31 @@ export function removeHdQualityReport(db: Database, id?: number): number {
   return removed;
 }
 
+const reportCompletions = new WeakMap<Database, Set<number>>();
+
+export async function completeHdQualityReport(
+  db: Database,
+  id: number,
+  notify: (report: HdQualityReport) => Promise<void>,
+): Promise<"completed" | "not_found" | "in_progress"> {
+  let pending = reportCompletions.get(db);
+  if (!pending) {
+    pending = new Set<number>();
+    reportCompletions.set(db, pending);
+  }
+  if (pending.has(id)) return "in_progress";
+  const report = listHdQualityReports(db).find(item => item.id === id);
+  if (!report) return "not_found";
+  pending.add(id);
+  try {
+    await notify(report);
+    removeHdQualityReport(db, id);
+    return "completed";
+  } finally {
+    pending.delete(id);
+  }
+}
+
 function formatWibDateTime(ms: number): string {
   const parts = new Intl.DateTimeFormat("id-ID", {
     timeZone: "Asia/Jakarta",
@@ -375,11 +401,11 @@ export function formatOwnerReportNotification(report: HdQualityReport): string {
   const specs = formatVideoSpecs(report);
   const reporterClean = report.reporterId.replace(/@s\.whatsapp\.net$/, "");
   const lines = [
-    `📢 *Laporan Kualitas HD Status (#RPT-${report.id})*`,
+    `📢 *${report.command === ".report" ? "Laporan Masalah Aiko" : "Laporan Kualitas HD Status"} (#RPT-${report.id})*`,
     `• Pelapor: ${report.reporterName} (${reporterClean})`,
     `• Chat: ${report.chatLabel}`,
     `• Fitur: \`${report.command}\``,
-    `• Link: ${report.sourceUrl || "(tidak ada link — video unggahan langsung)"}`,
+    ...(report.command === ".report" ? [] : [`• Link: ${report.sourceUrl || "(tidak ada link — video unggahan langsung)"}`]),
   ];
   if (specs) lines.push(`• Detail Video: ${specs}`);
   if (report.fileName && !report.sourceUrl) lines.push(`• File: ${report.fileName}`);
@@ -392,20 +418,20 @@ export function formatOwnerReportNotification(report: HdQualityReport): string {
 
 export function formatOwnerReportList(reports: HdQualityReport[]): string {
   if (reports.length === 0) {
-    return "Belum ada laporan kualitas HD Status (`.report`) yang masuk.";
+    return "Belum ada laporan (`.report`) yang masuk.";
   }
   const latest = [...reports].reverse().slice(0, 15);
-  const lines = [`📋 *Daftar Laporan HD Status (${reports.length} total)*`];
+  const lines = [`📋 *Daftar Laporan (${reports.length} total)*`];
   for (const r of latest) {
     const specs = formatVideoSpecs(r);
     lines.push(
       `\n*#RPT-${r.id}* · \`${r.command}\` · ${formatWibDateTime(r.createdAt)}\n` +
         `Pelapor: ${r.reporterName} (${r.chatLabel})\n` +
-        `Link: ${r.sourceUrl || "(unggah langsung)"}${specs ? `\nSpec: ${specs}` : ""}${r.note ? `\nCatatan: ${r.note}` : ""}`,
+        `Jenis: ${r.command === ".report" ? "Masalah umum" : "Kualitas media"}${r.sourceUrl ? `\nLink: ${r.sourceUrl}` : ""}${specs ? `\nSpec: ${specs}` : ""}${r.note ? `\nCatatan: ${r.note}` : ""}`,
     );
   }
   lines.push(
-    "\nKetik `.reports done <id>` untuk hapus satu laporan, atau `.reports clear` untuk bersihkan semua.",
+    "\nKetik `.reports done <id>` untuk menandai selesai dan mengabari pelapor lewat chat pribadi, atau `.reports clear` untuk bersihkan semua.",
   );
   return lines.join("\n");
 }

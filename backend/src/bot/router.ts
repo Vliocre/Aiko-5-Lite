@@ -13,6 +13,7 @@ import { downloadTikTok, downloadTikTokAudio, enhanceVideoForHdStatus, formatDow
 import { downloadInstagram, instagramLink } from "./instagram";
 import { ActiveTaskRegistry, CancelledError, isAbortError, throwIfAborted } from "./cancel";
 import {
+  completeHdQualityReport,
   extractSupportedMediaUrlFromArgs,
   findMediaSource,
   formatOwnerReportList,
@@ -4288,18 +4289,23 @@ export function setupRouter(
             case "report": {
               const parsed = extractSupportedMediaUrlFromArgs(args);
               const quotedDocName = quoted?.documentMessage?.fileName || undefined;
-              const ctx = resolveHdReportContext(db, {
+              if (parsed.note.length > 2000) {
+                await sock.sendMessage(chatId, { text: "Deskripsi laporan maksimal 2000 karakter." }, replyOptions);
+                continue;
+              }
+              const generalReport = Boolean(parsed.note && !parsed.url && !quotedVideo && !quotedDocName);
+              const ctx = generalReport ? null : resolveHdReportContext(db, {
                 chatId,
                 senderId: verifiedSender,
                 quotedMessageId: contextInfo?.stanzaId,
                 quotedFileName: quotedDocName,
               });
-              if (!ctx && !parsed.url) {
+              if (!ctx && !parsed.url && !parsed.note) {
                 await sock.sendMessage(
                   chatId,
                   {
                     text:
-                      "Belum ada hasil `.sw` atau `.hd status` terbaru yang terdeteksi untuk dilaporkan.\n" +
+                      "Tulis masalah yang ingin dilaporkan, misalnya `.report stiker audio tidak bisa difavoritkan`.\n" +
                       "Balas video hasil `.sw` / `.hd status` dengan `.report`, atau kirim `.report <link tiktok/ig> <keterangan opsional>`.",
                   },
                   replyOptions,
@@ -4319,7 +4325,7 @@ export function setupRouter(
                 reporterName: senderName || "User",
                 chatId,
                 chatLabel,
-                command: ctx?.command || (parsed.url ? ".sw" : ".hd status"),
+                command: generalReport ? ".report" : ctx?.command || (parsed.url ? ".sw" : ".hd status"),
                 platform,
                 sourceUrl,
                 fileName: ctx?.fileName || quotedDocName,
@@ -4337,7 +4343,7 @@ export function setupRouter(
                 await sock.sendMessage(
                   chatId,
                   {
-                    text: `Laporan untuk video ini sudah tercatat (*#RPT-${saved.existing.id}*) dan diteruskan ke owner. Terima kasih ya!`,
+                    text: `Laporan ini sudah tercatat (*#RPT-${saved.existing.id}*) dan diteruskan ke owner. Terima kasih ya!`,
                   },
                   replyOptions,
                 );
@@ -4392,7 +4398,7 @@ export function setupRouter(
                 broadcastWs?.("hd_reports_update", { count: 0 });
                 await sock.sendMessage(
                   chatId,
-                  { text: `Berhasil membersihkan ${cleared} laporan HD Status.` },
+                  { text: `Berhasil membersihkan ${cleared} laporan.` },
                   replyOptions,
                 );
                 continue;
@@ -4408,6 +4414,33 @@ export function setupRouter(
                   );
                   continue;
                 }
+                if (sub === "done") {
+                  let result: Awaited<ReturnType<typeof completeHdQualityReport>>;
+                  try {
+                    result = await completeHdQualityReport(db, numId, async report => {
+                      if (!/^[^@\s]+@(s\.whatsapp\.net|lid)$/.test(report.reporterId)) {
+                        throw new Error("Alamat chat pribadi pelapor tidak valid.");
+                      }
+                      await sock.sendMessage(report.reporterId, {
+                        text: `Laporan #RPT-${report.id} sudah ditandai selesai oleh owner.\n${report.note ? `Laporan kamu: ${report.note}\n` : ""}Terima kasih sudah melaporkan masalah ini. Kalau masih terjadi, kirim .report dengan deskripsi terbarunya.`,
+                      });
+                    });
+                  } catch (error) {
+                    console.warn("[Reports] Completion notification failed:", error instanceof Error ? error.message : error);
+                    await sock.sendMessage(chatId, {
+                      text: `Pemberitahuan laporan #RPT-${numId} gagal dikirim. Laporan tetap tersimpan. Coba lagi dengan .reports done ${numId}.`,
+                    }, replyOptions);
+                    continue;
+                  }
+                  broadcastWs?.("hd_reports_update", { count: listHdQualityReports(db).length });
+                  const text = result === "completed"
+                    ? `Laporan #RPT-${numId} selesai. Pemberitahuan sudah dikirim ke chat pribadi pelapor.`
+                    : result === "in_progress"
+                      ? `Pemberitahuan laporan #RPT-${numId} sedang dikirim.`
+                      : `Laporan #RPT-${numId} tidak ditemukan.`;
+                  await sock.sendMessage(chatId, { text }, replyOptions);
+                  continue;
+                }
                 const removed = removeHdQualityReport(db, numId);
                 if (removed > 0) {
                   broadcastWs?.("hd_reports_update", { count: listHdQualityReports(db).length });
@@ -4416,7 +4449,7 @@ export function setupRouter(
                   chatId,
                   {
                     text: removed > 0
-                      ? `Laporan *#RPT-${numId}* ditandai selesai dan dihapus dari daftar.`
+                      ? `Laporan *#RPT-${numId}* dihapus dari daftar.`
                       : `Laporan *#RPT-${numId}* tidak ditemukan.`,
                   },
                   replyOptions,
