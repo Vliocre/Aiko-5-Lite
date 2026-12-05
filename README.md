@@ -56,3 +56,15 @@ flutter build apk --debug
 Pasang build/app/outputs/flutter-apk/app-debug.apk untuk pengujian. Buka Aiko 5 Lite, isi URL HTTPS situs dan token owner, lalu pilih **Hubungkan dan simpan**. Aplikasi memverifikasi token sebelum menyimpan pengaturan di SharedPreferences. Untuk distribusi publik, konfigurasikan signing key Android release milik Anda.
 
 Di tab Bot, pindai QR dari menu Perangkat tertaut WhatsApp, atau minta kode pairing setelah QR muncul. Tab Daget memakai sesi dan klaim yang sama dengan perintah .daget. Tab Catatan menyimpan anggaran dan transaksi owner serta mengirim pengingat melalui WhatsApp. Reset chat menghapus riwayat percakapan aplikasi. Memori personal yang digunakan lintas percakapan tetap tersimpan.
+
+## Deploy otomatis dari lokal
+
+Workflow `.github/workflows/deploy-backend.yml` memeriksa build dan tes backend di Linux. Push perubahan backend ke main akan menjalankan deployment melalui SSH sebagai user aiko. Pull request hanya menjalankan verifikasi. Workflow dapat dijalankan ulang melalui Actions ? Deploy backend ? Run workflow pada branch main.
+
+Siapkan public key SSH khusus pada `/home/aiko/.ssh/authorized_keys`, lalu simpan private key pasangannya sebagai repository secret `VPS_SSH_KEY` melalui Settings ? Secrets and variables ? Actions. Private key tidak disimpan dalam repository. Workflow awal akan melewati deployment jika secret belum diisi.
+
+Target SSH adalah `aiko@191.222.34.110` dan folder `/home/aiko/Aiko-5-Lite`. Host key server dipasang di `.github/known_hosts`. Jika IP atau host key server berubah, sesuaikan konfigurasi itu setelah memverifikasi identitas server.
+
+VPS memerlukan Git, Node 22, PM2, tar, dan flock. Repository VPS harus berada pada main, bersih dari perubahan berkas tracked, serta memiliki backend/.env, dist, dan node_modules dari instalasi pertama. User aiko harus bisa mengambil kode dari origin tanpa prompt. Repo private memerlukan autentikasi Git tersendiri pada VPS.
+
+Deployment menyiapkan dependensi dan build dalam folder sementara sebelum me-restart bot. Artefak runtime sebelumnya dipulihkan jika restart atau pemeriksaan API gagal. Source Git tetap menunjuk commit deployment, sehingga kegagalan harus diperiksa lewat log Actions sebelum perubahan berikutnya. Database, sesi WhatsApp, dan konfigurasi runtime tetap berada pada folder backend di VPS. Hindari menyalakan PM2 watch selama deployment.
