@@ -9,6 +9,7 @@ Gunakan Node.js 22.13 atau lebih baru pada cabang 22, npm, Git, dan PM2. Jalanka
 ```bash
 cd backend
 npm ci
+npm run setup:media
 npm run build
 npm test
 cp .env.example .env
@@ -68,3 +69,18 @@ Target SSH adalah `aiko@191.222.34.110` dan folder `/home/aiko/Aiko-5-Lite`. Hos
 VPS memerlukan Git, Node 22, PM2, tar, dan flock. Repository VPS harus berada pada main, bersih dari perubahan berkas tracked, serta memiliki backend/.env, dist, dan node_modules dari instalasi pertama. User aiko harus bisa mengambil kode dari origin tanpa prompt. Repo private memerlukan autentikasi Git tersendiri pada VPS.
 
 Deployment menyiapkan dependensi dan build dalam folder sementara sebelum me-restart bot. Artefak runtime sebelumnya dipulihkan jika restart atau pemeriksaan API gagal. Source Git tetap menunjuk commit deployment, sehingga kegagalan harus diperiksa lewat log Actions sebelum perubahan berikutnya. Database, sesi WhatsApp, dan konfigurasi runtime tetap berada pada folder backend di VPS. Hindari menyalakan PM2 watch selama deployment.
+
+## Perintah media tambahan
+
+| Perintah | Penggunaan |
+| --- | --- |
+| `.igm <link Instagram>` | Ambil MP3 dari video/reel, termasuk video dalam carousel. |
+| `.mp3` | Balas video atau dokumen video untuk mengubahnya menjadi MP3. |
+| `.rvo` | Balas pesan sekali lihat untuk mengirim ulang media yang masih bisa diunduh bot. |
+| `.yt <link>` / `.ytm <link>` | Video / MP3 YouTube. |
+| `.pin <link>` | Gambar atau video Pinterest. |
+| `.fb <link>` / `.fbm <link>` | Video / MP3 Facebook. |
+
+Gunakan tautan publik, satu tautan per perintah. Batas unduhan baru 128 MB; MP3 di atas 16 MB dan video di atas 48 MB dikirim sebagai dokumen. Kuota media grup berlaku dan `.cancel` membatalkan proses. Media yang sudah tidak tersedia, memerlukan login, atau ditolak platform bisa gagal diunduh.
+
+`npm run setup:media` memasang yt-dlp versi 2026.12.06 dari rilis resminya dengan verifikasi SHA-256 ke `backend/tools/` (diabaikan Git). Mendukung Windows x64 dan Ubuntu Linux x64/arm64. FFmpeg dan Node 22 yang sudah ada digunakan untuk konversi dan ekstraksi YouTube. Jika memakai instalasi sendiri, isi `YT_DLP_PATH` dengan path absolut. Deployment otomatis ikut memasang dan memulihkan folder tools bersama runtime jika gagal. Versi yt-dlp dikunci di `backend/scripts/setup-media.cjs`; perbarui versi tersebut ketika situs sumber mengubah formatnya.

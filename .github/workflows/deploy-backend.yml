@@ -34,6 +34,7 @@ jobs:
           cache: npm
           cache-dependency-path: backend/package-lock.json
       - run: npm ci --no-audit --no-fund
+      - run: npm run setup:media
       - run: npm run build
       - run: npm test
 

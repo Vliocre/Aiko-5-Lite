@@ -1,3 +1,4 @@
+import { defaultMediaServices, MediaCommand, MediaCommandServices, prepareMediaRequest, runMediaRequest } from "./media-commands";
 import { suspendWarnMember } from "./group-suspension";
 import { isMetadataRateLimit } from "./group-metadata-cache";
 import {
@@ -547,7 +548,9 @@ export function setupRouter(
   ) => Promise<string | void> = async (jid, payload, options) =>
     sendAudioSticker(sock, jid, payload, { quoted: options?.quoted, db }),
   downloadMediaBuffer: typeof downloadMedia = downloadMedia,
+  mediaServices: Partial<MediaCommandServices> = {},
 ): void {
+  const media = { ...defaultMediaServices, download: downloadMediaBuffer, ...mediaServices };
   const stickerRequests = new Set<string>();
   const pendingAudioStickerClips = new Map<
     string,
@@ -580,8 +583,9 @@ export function setupRouter(
     "wm", "watermark", "take", "swm",
     "caption", "smeme", "scaption", "stickercaption",
     "tt", "tiktok", "ttm", "ig", "hd", "sw",
+    "igm", "rvo", "mp3", "yt", "ytm", "pin", "fb", "fbm",
   ]);
-  const DOWNLOADER_MAINTENANCE_COMMANDS = new Set(["ig", "tt", "tiktok", "ttm"]);
+  const DOWNLOADER_MAINTENANCE_COMMANDS = new Set(["ig", "tt", "tiktok", "ttm", "igm", "yt", "ytm", "pin", "fb", "fbm"]);
   const DEFAULT_DOWNLOADER_MAINTENANCE_UNTIL_MS = Date.parse("2026-11-28T22:00:00+07:00");
   const getDownloaderMaintenanceState = (nowMs = Date.now()): { active: boolean; untilMs: number | null } => {
     const manual = db.getSetting<boolean | null>("features:downloader_maintenance", null);
@@ -838,7 +842,7 @@ export function setupRouter(
           extendedText ||
           imageCaption ||
           videoCaption ||
-          (/^[./](?:hd(?:\s+status)?|s|stiker|sticker|(?:wm|watermark|take|swm)(?:\s+.+)?)$/i.test(documentCaption)
+          (/^[./](?:hd(?:\s+status)?|mp3|rvo|s|stiker|sticker|(?:wm|watermark|take|swm)(?:\s+.+)?)$/i.test(documentCaption)
             ? documentCaption
             : "")
         ).trim();
@@ -4918,6 +4922,48 @@ export function setupRouter(
               } finally {
                 convertTasks.unregister(hdTask.id);
                 if (activeStatusVideoTaskId === hdTask.id) activeStatusVideoTaskId = null;
+              }
+              continue;
+            }
+
+            case "igm":
+            case "rvo":
+            case "mp3":
+            case "yt":
+            case "ytm":
+            case "pin":
+            case "fb":
+            case "fbm": {
+              let request;
+              try {
+                request = prepareMediaRequest(command as MediaCommand, args, msg, quoted);
+              } catch (error: any) {
+                await sock.sendMessage(chatId, {text: error.message}, replyOptions);
+                continue;
+              }
+              const quota = await consumeGroupQuotaOrDeny("media");
+              if (quota === false) continue;
+              const task = convertTasks.register(chatId, verifiedSender, "." + command);
+              let delivered = 0;
+              try {
+                await sock.sendMessage(chatId, {text: "Sebentar ya, aku proses medianya. Ketik .cancel untuk membatalkan."}, replyOptions);
+                await runMediaRequest(request, media, async content => {
+                  throwIfAborted(task.controller.signal);
+                  await sock.sendMessage(chatId, content as any, replyOptions);
+                  delivered++;
+                }, task.controller.signal);
+              } catch (error: any) {
+                if (quota && delivered === 0) refundGroupFeatureQuota(db, quota, {
+                  groupId: chatId, userId: verifiedSender, kind: "media",
+                });
+                if (!task.controller.signal.aborted && !isAbortError(error)) {
+                  console.warn(`[Router] .${command} failed:`, error?.message || error);
+                  await sock.sendMessage(chatId, {text: command === "rvo"
+                    ? "Media sekali lihat sudah tidak tersedia atau gagal diunduh. Bot hanya bisa mengirim ulang media yang masih bisa diakses."
+                    : "Media belum berhasil diproses. Batas ukuran 128 MB; konversi MP3 membutuhkan video dengan audio. Unduhan membutuhkan tautan publik yang dapat diakses tanpa login. Jika masih gagal, kirim .report beserta deskripsinya."}, replyOptions);
+                }
+              } finally {
+                convertTasks.unregister(task.id);
               }
               continue;
             }

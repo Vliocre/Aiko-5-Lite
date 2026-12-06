@@ -53,7 +53,7 @@ const menuTopics = [
   {
     key: "stiker", label: "Stiker, TikTok & Instagram",
     guide: [
-      "*Unduh TikTok, Instagram & HD Status*\nKirim `.sw <link tiktok/ig>` untuk langsung unduh dan siapkan video menjadi HD siap Status WA sesuai resolusi & FPS sumber (gabungan `.tt`/`.ig` + `.hd status` dalam satu perintah).\nKirim `.tt <link video>` untuk unduh MP4 TikTok siap putar di WhatsApp.\nBalas video atau dokumen MP4 dengan `.hd` untuk versi dokumen, atau `.hd status` untuk video HD Status sesuai kualitas sumber.\nKirim `.ttm <link tiktok>` untuk mengubah video TikTok menjadi audio MP3 (Aiko 5 Sakura).\nKirim `.ig <link instagram>` untuk unduh foto, reel, atau video Instagram (Aiko 5 Sakura).\nKirim `.report <deskripsi masalah>` untuk melaporkan masalah Aiko.\nKirim `.report` jika hasil `.sw` / `.hd status` masih burik agar link dan detail videonya langsung diteruskan ke owner.\nKirim `.cancel` (atau `.batal`) kapan saja untuk membatalkan proses unduh atau konversi yang sedang berjalan.",
+      "*Unduh TikTok, Instagram & HD Status*\nTambahan: `.igm <link>` untuk MP3 IG, `.mp3` balas video untuk MP3, `.yt` / `.ytm` untuk video / MP3 YouTube, `.pin` untuk gambar/video Pinterest, `.fb` / `.fbm` untuk video / MP3 Facebook, dan `.rvo` balas pesan sekali lihat yang masih tersedia.\nKirim `.sw <link tiktok/ig>` untuk langsung unduh dan siapkan video menjadi HD siap Status WA sesuai resolusi & FPS sumber (gabungan `.tt`/`.ig` + `.hd status` dalam satu perintah).\nKirim `.tt <link video>` untuk unduh MP4 TikTok siap putar di WhatsApp.\nBalas video atau dokumen MP4 dengan `.hd` untuk versi dokumen, atau `.hd status` untuk video HD Status sesuai kualitas sumber.\nKirim `.ttm <link tiktok>` untuk mengubah video TikTok menjadi audio MP3 (Aiko 5 Sakura).\nKirim `.ig <link instagram>` untuk unduh foto, reel, atau video Instagram (Aiko 5 Sakura).\nKirim `.report <deskripsi masalah>` untuk melaporkan masalah Aiko.\nKirim `.report` jika hasil `.sw` / `.hd status` masih burik agar link dan detail videonya langsung diteruskan ke owner.\nKirim `.cancel` (atau `.batal`) kapan saja untuk membatalkan proses unduh atau konversi yang sedang berjalan.",
       "Balas foto, GIF, atau satu album dengan `.s`. Tiap foto jadi satu stiker. Untuk stiker bergerak, kirim/balas GIF (otomatis dipotong maks. 15 detik) atau video berdurasi maksimal 15 detik.",
       "*Stiker Audio (Bersuara)*\nKirim/balas video dengan `.sa` (hingga 15 detik 512x512 <500KB + suaranya; pakai `.sa max` untuk prioritas FPS tertinggi ~3 detik tetap <500KB, atau potong `.sa 5` / `.sa 5-15`), balas VN/audio dengan `.sa` dulu lalu balas foto/stiker dengan `.sa`.",
       "*Stiker ke Gambar PNG*\nBalas stiker dengan `.toimg` untuk mengubah stiker menjadi gambar PNG.",
@@ -197,6 +197,11 @@ export function aikoAllCommands(db?: Database): string {
       "`.caption` (`.smeme`, `.scaption`, `.stickercaption`) — Tulis teks di stiker/foto",
       "`.tt` (`.tiktok`) — Unduh video TikTok MP4",
       "`.ttm` — Unduh audio MP3 TikTok",
+      "`.igm <link IG>` / `.mp3` (balas video) - Ubah video menjadi MP3",
+      "`.yt <link>` / `.ytm <link>` - Video / MP3 YouTube",
+      "`.pin <link>` - Gambar atau video Pinterest",
+      "`.fb <link>` / `.fbm <link>` - Video / MP3 Facebook",
+      "`.rvo` (balas pesan sekali lihat) - Kirim ulang media yang masih tersedia",
       "`.ig` — Unduh foto, reel, atau video Instagram",
       "`.sw <link>` — Gabungan `.tt`/`.ig` + `.hd status` (unduh & langsung optimalkan jadi video HD siap Status WA)",
       "`.hd` — Ubah video jadi dokumen MP4 / `.hd status` untuk optimasi HD Status",

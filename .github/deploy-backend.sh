@@ -35,7 +35,7 @@ cleanup() {
   trap - EXIT
   set +e
   if [[ "$result" != 0 && "$replacing" == true ]]; then
-    for name in dist node_modules; do
+    for name in dist node_modules tools; do
       if [[ -d "$previous/$name" ]]; then
         rm -rf -- "$backend/$name"
         mv "$previous/$name" "$backend/$name"
@@ -50,11 +50,12 @@ cleanup() {
 trap cleanup EXIT
 
 git archive "$sha" backend | tar -x -C "$stage"
-(cd "$stage/backend" && npm ci --no-audit --no-fund && npm run build)
+(cd "$stage/backend" && npm ci --no-audit --no-fund && npm run setup:media && npm run build)
 git merge --ff-only "$sha"
+mkdir -p "$backend/tools"
 pm2 stop aiko-5-lite
 replacing=true
-for name in dist node_modules; do
+for name in dist node_modules tools; do
   mv "$backend/$name" "$previous/$name"
   mv "$stage/backend/$name" "$backend/$name"
 done

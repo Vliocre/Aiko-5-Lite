@@ -6,3 +6,4 @@ backend/*.db*
 backend/data/
 backend/assets/daget-sticker.webp
 *.log
+backend/tools/
