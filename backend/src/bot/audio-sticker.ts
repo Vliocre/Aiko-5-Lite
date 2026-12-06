@@ -1,3 +1,4 @@
+import {runStickerWorker} from "./sticker-worker-client";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import fsp from "node:fs/promises";
@@ -837,6 +838,16 @@ interface SmoothCrispTier {
  * sizing (512 -> 384 -> 320 -> 288 -> 256) within a 512px canvas.
  */
 export async function videoToAudioStickerAssets(
+  videoBuffer: Buffer,
+  packName = "Aiko",
+  author = "Stiker Audio Aiko",
+  clipOpts?: AudioStickerVideoClipOptions,
+  signal?: AbortSignal,
+): Promise<AudioStickerPayload> {
+  return runStickerWorker("audio",videoBuffer,{packName,author,clipOpts},signal);
+}
+
+export async function encodeVideoAudioSticker(
   videoBuffer: Buffer,
   packName = "Aiko",
   author = "Stiker Audio Aiko",

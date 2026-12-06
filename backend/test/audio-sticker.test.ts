@@ -735,7 +735,13 @@ test("15-second audio stickers stay synchronized, decodable, and below the WebP 
       "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=16",
       "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", input,
     ], { timeout: 30000, windowsHide: true });
-    const result = await videoToAudioStickerAssets(await fs.readFile(input));
+    const beforeRss = process.memoryUsage().rss;
+    let peakRss = beforeRss;
+    const sampleMemory = setInterval(() => {peakRss=Math.max(peakRss,process.memoryUsage().rss);},20);
+    let result: AudioStickerPayload;
+    try {result = await videoToAudioStickerAssets(await fs.readFile(input));}
+    finally {clearInterval(sampleMemory);}
+    assert.ok(peakRss-beforeRss < 96*1024*1024, `Parent RSS increased by ${(peakRss-beforeRss)/1024/1024} MB`);
     const meta = await sharp(result.webp, { animated: true }).metadata();
     assert.equal(AUDIO_STICKER_VIDEO_MAX_SECONDS, 15);
     assert.equal(AUDIO_STICKER_STATIC_MAX_SECONDS, 15);
@@ -777,4 +783,21 @@ test("music Opus encoding limits downmix peaks and trims audio to 15 seconds", a
     assert.ok(peak <= 0.98, String(peak));
     assert.ok(Math.abs(samples.length / 2 / 48000 - 15) < 0.02);
   } finally { await fs.rm(folder, {recursive:true, force:true}); }
+});
+
+test("animated sticker workers abort promptly, clean job files, and allow a subsequent request", async () => {
+  const controller = new AbortController();
+  const before = new Set((await fs.readdir(os.tmpdir())).filter(name=>name.startsWith("aiko-sticker-job-")));
+  const input = Buffer.from("cancel-test-"+Math.random());
+  const pending = videoToAudioStickerAssets(input,"Aiko","Test",undefined,controller.signal);
+  setTimeout(()=>controller.abort(new Error("cancelled by test")),50);
+  await assert.rejects(pending,/cancelled by test/);
+  const after = (await fs.readdir(os.tmpdir())).filter(name=>name.startsWith("aiko-sticker-job-") && !before.has(name));
+  for (const name of after) {
+    const remaining = await fs.readFile(path.join(os.tmpdir(),name,"input")).catch(()=>Buffer.alloc(0));
+    assert.notDeepEqual(remaining,input,"Cancelled job directory was not removed");
+  }
+  const mp4 = await makeSyntheticMp4(true);
+  const result = await videoToAudioStickerAssets(mp4);
+  assert.ok(result.webp.length > 0);
 });

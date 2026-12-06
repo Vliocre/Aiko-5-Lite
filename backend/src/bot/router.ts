@@ -481,11 +481,11 @@ export function setupRouter(
   broadcastWs?: (event: string, data: unknown) => void,
   respond: typeof aiChat = aiChat,
   loadVisual: typeof loadMediaVisual = loadMediaVisual,
-  makeSticker: (content: proto.IMessage) => Promise<Buffer> = async content => {
+  makeSticker: (content: proto.IMessage, signal?: AbortSignal) => Promise<Buffer> = async (content, signal) => {
     if (content.imageMessage) {
-      const buf = await downloadMedia(content.imageMessage, "image");
+      const buf = await downloadMedia(content.imageMessage, "image", MAX_MEDIA_BYTES, signal);
       if (content.imageMessage.mimetype?.toLowerCase() === "image/gif" || isGifBuffer(buf)) {
-        return videoToSticker(buf, undefined, undefined, 15);
+        return videoToSticker(buf, undefined, undefined, 15, signal);
       }
       return imageToSticker(buf);
     }
@@ -493,12 +493,12 @@ export function setupRouter(
       if (!content.videoMessage.gifPlayback && (content.videoMessage.seconds || 0) > 15) {
         throw new Error("videonya maksimal 15 detik ya");
       }
-      return videoToSticker(await downloadMedia(content.videoMessage, "video"), undefined, undefined, 15);
+      return videoToSticker(await downloadMedia(content.videoMessage, "video", MAX_MEDIA_BYTES, signal), undefined, undefined, 15, signal);
     }
     if (content.documentMessage && isStickerDocument(content.documentMessage)) {
-      const buf = await downloadMedia(content.documentMessage, "document");
+      const buf = await downloadMedia(content.documentMessage, "document", MAX_MEDIA_BYTES, signal);
       if (isGifDocument(content.documentMessage) || isGifBuffer(buf)) {
-        return videoToSticker(buf, undefined, undefined, 15);
+        return videoToSticker(buf, undefined, undefined, 15, signal);
       }
       return imageToSticker(buf);
     }
@@ -3069,11 +3069,14 @@ export function setupRouter(
                 const stickerTask = convertTasks.register(chatId, verifiedSender, ".s");
                 try {
                   if (media.length > 1) await sock.sendMessage(chatId, { text: `Aku bikin ${media.length} stiker dulu ya.` }, replyOptions);
+                  else if (media[0].videoMessage || isGifDocument(media[0].documentMessage) || media[0].imageMessage?.mimetype === "image/gif") {
+                    await sock.sendMessage(chatId, {text:"Aku proses animasinya jadi stiker dulu ya. Ketik .cancel untuk membatalkan."}, replyOptions);
+                  }
                   let succeeded = 0;
                   for (const item of media) {
                     if (stickerTask.controller.signal.aborted) break;
                     try {
-                      const sticker = await makeSticker(item);
+                      const sticker = await makeSticker(item, stickerTask.controller.signal);
                       if (stickerTask.controller.signal.aborted) break;
                       await sock.sendMessage(
                         chatId,
@@ -3249,6 +3252,7 @@ export function setupRouter(
                   stickerRequests.add(chatId);
                   const saVidTask = convertTasks.register(chatId, verifiedSender, ".sa");
                   try {
+                    await sock.sendMessage(chatId, {text: "Aku proses video jadi stiker audio dulu ya. Ketik .cancel untuk membatalkan."}, replyOptions);
                     const clipOpts = parseAudioStickerVideoClipArg(spokenPrompt) || undefined;
                     const rawVideo = await downloadMediaBuffer(videoTarget, "video", MAX_MEDIA_BYTES, saVidTask.controller.signal);
                     const payload = await videoToAudioStickerAssets(
@@ -3363,7 +3367,7 @@ export function setupRouter(
                 console.error("[Router] Audio sticker (.sa) error:", err);
                 const msgText =
                   err instanceof Error &&
-                  /nggak ada suaranya|tidak bisa dibaca|Media maksimal|belum siap/i.test(err.message)
+                  /nggak ada suaranya|tidak bisa dibaca|Media maksimal|belum siap|Konversi stiker terlalu lama|Proses stiker berhenti|500 KB/i.test(err.message)
                     ? err.message
                     : "Uwahh! Gagal membuat stiker audio. Pastikan video punya suara atau format media didukung ya!";
                 await sock.sendMessage(chatId, { text: msgText }, replyOptions);

@@ -1,3 +1,5 @@
+import {runStickerWorker} from "./sticker-worker-client";
+import {throwIfAborted} from "./cancel";
 import sharp from "sharp";
 import ffmpeg from "fluent-ffmpeg";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
@@ -328,10 +330,22 @@ function detectAnimatedInputExtension(buffer: Buffer): string {
  */
 export async function videoToSticker(
   videoBuffer: Buffer,
+  packName = "Anime Waifu",
+  author = "AIKO.OS",
+  maxSeconds = MAX_STICKER_SECONDS,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return runStickerWorker("video",videoBuffer,{packName,author,maxSeconds},signal);
+}
+
+export async function encodeVideoSticker(
+  videoBuffer: Buffer,
   packName: string = "Anime Waifu",
   author: string = "AIKO.OS",
   maxSeconds = MAX_STICKER_SECONDS,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
+  throwIfAborted(signal);
   if (!Buffer.isBuffer(videoBuffer) || videoBuffer.length === 0) {
     throw new Error("Buffer video/GIF kosong.");
   }
@@ -355,6 +369,7 @@ export async function videoToSticker(
 
     let bestSticker: Buffer | null = null;
     for (const tier of tiers) {
+      throwIfAborted(signal);
       const targetFps = Math.min(tier.fps, Math.max(1, Math.floor(96 * 1024 * 1024 / (512 * 512 * 4 * clipSeconds))));
       const vf = [
         "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
@@ -386,6 +401,7 @@ export async function videoToSticker(
         {
           encoding: "buffer",
           timeout: 45_000,
+          signal,
           maxBuffer: 256 * 1024 * 1024,
           windowsHide: true,
         },
@@ -427,6 +443,7 @@ export async function videoToSticker(
           .toBuffer();
 
       for (const quality of tier.qualities) {
+        throwIfAborted(signal);
         let rawWebp = await encodeAnimatedFrames(trimmedRaw, quality);
 
         // libwebp's WebPAnimEncoder collapses 100%-identical frames (e.g. solid-color clips)

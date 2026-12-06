@@ -24,7 +24,7 @@ pm2 start ecosystem.config.cjs
 pm2 save
 ```
 
-Untuk menjalankan di terminal gunakan `npm start`. Untuk memulai PM2 setelah reboot, jalankan `pm2 startup` dan ikuti perintah yang dicetak PM2. Konfigurasi menggunakan satu proses, batas old-space V8 192 MB, dan ambang restart PM2 350 MB. Memori aktual bergantung pada grup dan ukuran media. FFmpeg dapat memakai memori tambahan sebagai proses anak.
+Untuk menjalankan di terminal gunakan `npm start`. Untuk memulai PM2 setelah reboot, jalankan `pm2 startup` dan ikuti perintah yang dicetak PM2. Konfigurasi menggunakan satu proses, batas old-space V8 192 MB, dan ambang restart PM2 350 MB. Memori aktual bergantung pada grup dan ukuran media. FFmpeg dapat memakai memori tambahan sebagai proses anak. Konversi video/GIF ke stiker, termasuk `.sa`, berjalan di worker terpisah agar frame animasi tidak menaikkan RSS proses bot hingga memicu restart PM2. Worker dibersihkan setelah selesai, gagal, atau dibatalkan; satu pekerjaan dibatasi tiga menit. Memori worker tetap menambah pemakaian RAM VPS sementara selama konversi.
 
 ## Nginx dan CloudPanel
 
