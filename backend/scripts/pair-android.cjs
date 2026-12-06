@@ -12,6 +12,7 @@ const qrPath = path.join(stateDir,'qr.png');
 const wa = new WAConnection('auth_info_baileys_android',false,'android');
 let stopped = false;
 let pairingSocket;
+let pairingDetails;
 let qrWork = Promise.resolve();
 const writeStatus = async value => fs.writeFile(statusPath,JSON.stringify({...value,updatedAt:new Date().toISOString()}),{mode:0o600});
 const timeout = setTimeout(()=>finish('expired'),5*60*1000);
@@ -28,8 +29,8 @@ wa.eventEmitter.on('qr',qr=>{
   qrWork = qrWork.then(async()=>{
     if(stopped)return;
     await fs.writeFile(qrPath,await qrcode.toBuffer(qr,{width:480,margin:2}),{mode:0o600});
-    await writeStatus({phase:'qr'});
     const socket = wa.getSock();
+    await writeStatus(socket === pairingSocket && pairingDetails ? pairingDetails : {phase:'qr'});
     if(process.argv.includes('--code') && socket && pairingSocket!==socket) {
       pairingSocket=socket;
       try {
@@ -37,7 +38,8 @@ wa.eventEmitter.on('qr',qr=>{
         const phone=previous.me?.id?.split(':')[0].split('@')[0];
         if(!/^\d{8,15}$/.test(phone||''))throw new Error('Nomor sesi web belum tersedia; gunakan QR.');
         const code=await socket.requestPairingCode(phone);
-        if(!stopped)await writeStatus({phase:'code',code,accountSuffix:phone.slice(-4)});
+        pairingDetails={phase:'code',code,accountSuffix:phone.slice(-4)};
+        if(!stopped)await writeStatus(pairingDetails);
       } catch(error) {if(!stopped)await writeStatus({phase:'qr',error:error.message});}
     }
   }).catch(error=>finish('failed',error.message));

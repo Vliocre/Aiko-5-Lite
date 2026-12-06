@@ -13,7 +13,7 @@ const changes = [
   ['const platformType = platform.toUpperCase();',
    'const platformType = platform.toUpperCase();\n    if (platformType === \'ANDROID\') return proto.DeviceProps.PlatformType.ANDROID_PHONE;'],
 ];
-function patchedSource(source) {
+function patchedSource(source, changes) {
   if (source.includes(marker)) {
     if (!changes.every(([,replacement])=>source.includes(replacement))) throw new Error('Incomplete Android backport.');
     return source;
@@ -26,6 +26,13 @@ function patchedSource(source) {
   return marker+'\n'+result;
 }
 const source = fs.readFileSync(file,'utf8');
-const result = patchedSource(source);
+const result = patchedSource(source,changes);
 if (source !== result) fs.writeFileSync(file,result);
-console.log('Baileys 6.7.24 Android companion backport ready.');
+const genericFile = path.join(root,'lib/Utils/generics.js');
+const genericSource = fs.readFileSync(genericFile,'utf8');
+const genericResult = patchedSource(genericSource,[
+  ['const platformType = proto.DeviceProps.PlatformType[browser.toUpperCase()];',
+   "const platformType = browser.toUpperCase() === 'ANDROID' ? proto.DeviceProps.PlatformType.ANDROID_PHONE : proto.DeviceProps.PlatformType[browser.toUpperCase()];"],
+]);
+if (genericSource !== genericResult) fs.writeFileSync(genericFile,genericResult);
+console.log('Baileys 6.7.24 Android QR and pairing-code backport ready.');

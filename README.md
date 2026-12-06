@@ -89,7 +89,7 @@ Untuk `.rvo`, bot menyimpan descriptor unduhan pesan asli di RAM maksimal 10 men
 
 ## Uji Android companion untuk view-once
 
-Baileys dikunci pada 6.7.24. Script postinstall `scripts/setup-wa-android.cjs` menerapkan tiga perubahan handshake dari upstream PR https://github.com/WhiskeySockets/Baileys/pull/2201: platform ANDROID, tanpa webInfo, serta device props ANDROID_PHONE. Patch memeriksa versi dan pola sumber sebelum menulis, serta aman dijalankan ulang. Ini mode eksperimental; dukungan media sekali lihat tetap harus diuji dari perangkat pengirim.
+Baileys dikunci pada 6.7.24. Script postinstall `scripts/setup-wa-android.cjs` menerapkan perubahan handshake dari upstream PR https://github.com/WhiskeySockets/Baileys/pull/2201: platform ANDROID, tanpa webInfo, serta device props ANDROID_PHONE. Pemetaan platform pada pairing dengan nomor telepon juga menggunakan ANDROID_PHONE. Patch memeriksa versi dan pola sumber sebelum menulis, serta aman dijalankan ulang. Ini mode eksperimental; dukungan media sekali lihat tetap harus diuji dari perangkat pengirim.
 
 Sesi utama default `WA_DEVICE_MODE=web` memakai `auth_info_baileys/`. Siapkan sesi uji dengan `npm run build` lalu `npm run pair:android -- --code` di backend. Script memakai direktori `auth_info_baileys_android/` yang terpisah. Kode pairing (untuk nomor bot dari sesi web) tersedia di `data/android-pair/status.json`; QR cadangan tersedia di `data/android-pair/qr.png`. Berkas ini privat dan tidak masuk Git. Pairing berhenti setelah berhasil atau lima menit. Sesi uji tidak memasang router dan tidak membalas chat.
 

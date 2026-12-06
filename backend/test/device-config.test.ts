@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {initAuthCreds, generateLoginNode, generateRegistrationNode, DEFAULT_CONNECTION_CONFIG, proto} from "@whiskeysockets/baileys";
+import {initAuthCreds, getPlatformId, generateLoginNode, generateRegistrationNode, DEFAULT_CONNECTION_CONFIG, proto} from "@whiskeysockets/baileys";
 import {deviceBrowser,mainDeviceConfig} from "../src/bot/device-config";
 
 test("Android mode has isolated auth and rejects invalid mode values",()=>{
@@ -20,4 +20,9 @@ test("registration and login payloads select Android phone and preserve web payl
   const device=proto.DeviceProps.decode(registration.devicePairingData!.deviceProps!);
   assert.equal(device.platformType,mode === "android" ? proto.DeviceProps.PlatformType.ANDROID_PHONE : proto.DeviceProps.PlatformType.CHROME);
  }
+});
+
+test("phone-number pairing codes identify Android as phone, not Chrome",()=>{
+ assert.equal(getPlatformId("Android"),String(proto.DeviceProps.PlatformType.ANDROID_PHONE));
+ assert.equal(getPlatformId("Chrome"),String(proto.DeviceProps.PlatformType.CHROME));
 });
