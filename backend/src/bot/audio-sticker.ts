@@ -936,6 +936,8 @@ export async function videoToAudioStickerAssets(
               { fps: 10, size: 320, qualities: [36, 30] },
               { fps: 10, size: 256, qualities: [42, 34] },
               { fps: 8, size: 256, qualities: [40, 32] },
+              { fps: 6, size: 256, qualities: [42, 34] },
+              { fps: 4, size: 256, qualities: [42, 34] },
             ];
 
     let chosenWebp: Buffer | null = null;
@@ -952,9 +954,9 @@ export async function videoToAudioStickerAssets(
       const vf =
         `hqdn3d=1.2:1.2:1.2:1.2,` +
         `scale=${tier.size}:${tier.size}:force_original_aspect_ratio=decrease:flags=lanczos,` +
-        `fps=${targetFps},` +
-        `pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,` +
-        `format=${pixFmt}`;
+        `fps=${targetFps},format=${pixFmt},` +
+        `pad=${tier.size}:${tier.size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,` +
+        `scale=512:512:flags=lanczos,format=${pixFmt}`;
 
       const { stdout: rawFrames } = await execFileAsync(
         ffmpegBin,
