@@ -4,6 +4,8 @@ import { convertVideoBufferToMp3, normalizeVideoForWhatsApp } from "./tiktok";
 import { throwIfAborted } from "./cancel";
 import { downloadSocialMedia, socialMediaLink } from "./social-media";
 
+export class MediaCommandError extends Error {}
+
 export type MediaCommand = "igm" | "rvo" | "mp3" | "yt" | "ytm" | "pin" | "fb" | "fbm";
 type SourceMedia = proto.Message.IImageMessage | proto.Message.IVideoMessage | proto.Message.IAudioMessage | proto.Message.IDocumentMessage;
 export type DownloadMedia = (source: SourceMedia, type: "image" | "video" | "audio" | "document", maxBytes: number, signal?: AbortSignal) => Promise<Buffer>;
@@ -56,6 +58,9 @@ export async function runMediaRequest(
   }
   throwIfAborted(signal);
   if ("source" in request) {
+    if (request.command === "rvo" && !request.source.mediaKey?.length) {
+      throw new MediaCommandError("Kunci media tidak ada di kutipan dan data aslinya belum tersimpan di bot. Kirim ulang media sekali lihat, lalu balas pesan barunya dengan .rvo. Jika WhatsApp tidak mengirimkan kunci medianya ke bot, media tidak bisa diunduh.");
+    }
     const buffer = await services.download(request.source, request.kind, MAX_BYTES, signal);
     throwIfAborted(signal);
     if (request.command === "mp3") {

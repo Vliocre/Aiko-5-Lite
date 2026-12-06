@@ -41,7 +41,7 @@ test("MP3 accepts quoted video and video documents; rvo unwraps media without fo
     assert.equal(output[0].ptt, false);
   }
   assert.throws(() => prepareMediaRequest("mp3", [], {}, {documentMessage:{mimetype:"text/plain"}}));
-  for (const [kind, payload] of Object.entries({image:{mimetype:"image/jpeg",viewOnce:true}, video:{mimetype:"video/mp4",viewOnce:true}, audio:{mimetype:"audio/ogg; codecs=opus",ptt:true,viewOnce:true}})) {
+  for (const [kind, payload] of Object.entries({image:{mimetype:"image/jpeg",viewOnce:true,mediaKey:Buffer.from("key")}, video:{mimetype:"video/mp4",viewOnce:true,mediaKey:Buffer.from("key")}, audio:{mimetype:"audio/ogg; codecs=opus",ptt:true,viewOnce:true,mediaKey:Buffer.from("key")}})) {
     const quoted = normalizeMessageContent({viewOnceMessageV2:{message:{[kind+"Message"]:payload}}});
     const output: any[] = [];
     await runMediaRequest(prepareMediaRequest("rvo", [], {}, quoted), services(), async c => {output.push(c);}, signal());
@@ -128,7 +128,7 @@ function routerHarness(api: Partial<MediaCommandServices>, group = false) {
     groupMetadata:async()=>({participants:[{id:"6289999999999@s.whatsapp.net"}]}),
     sendMessage:async(_:string,c:any)=>{sent.push(c);}} as unknown as WASocket;
   setupRouter(sock,db,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,api);
-  const send = (message:any) => handler({type:"notify", messages:[{key:{id:String(Math.random()),remoteJid:group?"test@g.us":"6289999999999@s.whatsapp.net",participant:group?"6289999999999@s.whatsapp.net":undefined},message}]});
+  const send = (message:any, id=String(Math.random())) => handler({type:"notify", messages:[{key:{id,remoteJid:group?"test@g.us":"6289999999999@s.whatsapp.net",participant:group?"6289999999999@s.whatsapp.net":undefined},message}]});
   return {db,sent,send};
 }
 
@@ -139,7 +139,7 @@ test("router handles quoted view-once and video document captions, and cancel in
     started();return new Promise((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason),{once:true}));
   }}));
   try {
-    await h.send({extendedTextMessage:{text:".rvo",contextInfo:{quotedMessage:{viewOnceMessageV2:{message:{videoMessage:{viewOnce:true}}}}}}});
+    await h.send({extendedTextMessage:{text:".rvo",contextInfo:{quotedMessage:{viewOnceMessageV2:{message:{videoMessage:{viewOnce:true,mediaKey:Buffer.from("key")}}}}}}});
     assert.ok(h.sent.some(c=>Buffer.isBuffer(c.video) && !c.viewOnce));
     await h.send({documentMessage:{caption:".mp3",mimetype:"video/mp4",fileName:"clip.mp4"}});
     assert.ok(h.sent.some(c=>c.mimetype === "audio/mpeg"));
@@ -182,5 +182,24 @@ test("new media commands refund failed requests and charge once when part of a c
     await h.send({conversation:".igm https://www.instagram.com/reel/abc/"});
     assert.equal(h.db.getGroupDailyQuotaUsage(groupId,userId,wib.dateKey).mediaUsed,1);
     assert.equal(h.sent.filter(c=>c.audio).length,1);
+  } finally {h.db.close();}
+});
+
+test("rvo resolves a stripped quote from its original incoming message and reports missing keys accurately", async () => {
+  const originalKey = Buffer.alloc(32,7);
+  let calls = 0;
+  const h = routerHarness(services({download:async (source,kind)=>{
+    calls++;assert.equal(kind,"image");assert.deepEqual(source.mediaKey,Buffer.alloc(32,7));
+    assert.equal(source.directPath,"/media/original");return bytes;
+  }}));
+  try {
+    await h.send({ephemeralMessage:{message:{viewOnceMessageV2:{message:{imageMessage:{mediaKey:originalKey,directPath:"/media/original",viewOnce:true}}}}}},"original-view-once");
+    originalKey.fill(0);
+    await h.send({extendedTextMessage:{text:".rvo",contextInfo:{stanzaId:"original-view-once",quotedMessage:{imageMessage:{viewOnce:true}}}}});
+    assert.equal(calls,1);
+    assert.ok(h.sent.some(c=>Buffer.isBuffer(c.image) && c.viewOnce === undefined));
+    await h.send({extendedTextMessage:{text:".rvo",contextInfo:{stanzaId:"never-seen",quotedMessage:{imageMessage:{viewOnce:true}}}}});
+    assert.equal(calls,1);
+    assert.match(h.sent.at(-1).text,/Kunci media tidak ada/);
   } finally {h.db.close();}
 });

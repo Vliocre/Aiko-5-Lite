@@ -1,4 +1,5 @@
-import { defaultMediaServices, MediaCommand, MediaCommandServices, prepareMediaRequest, runMediaRequest } from "./media-commands";
+import {MediaReferences} from "./media-references";
+import { defaultMediaServices, MediaCommand, MediaCommandError, MediaCommandServices, prepareMediaRequest, runMediaRequest } from "./media-commands";
 import { suspendWarnMember } from "./group-suspension";
 import { isMetadataRateLimit } from "./group-metadata-cache";
 import {
@@ -552,6 +553,7 @@ export function setupRouter(
 ): void {
   const media = { ...defaultMediaServices, download: downloadMediaBuffer, ...mediaServices };
   const stickerRequests = new Set<string>();
+  const mediaReferences = new MediaReferences();
   const pendingAudioStickerClips = new Map<
     string,
     { audio: PreparedStickerAudio; expiresAt: number }
@@ -665,6 +667,7 @@ export function setupRouter(
         keysToRead.push(m.key);
       }
 
+      mediaReferences.remember(m);
       const norm = normalizeMessageContent(m.message);
       const protoMsg = norm?.protocolMessage;
       if (protoMsg) {
@@ -675,6 +678,7 @@ export function setupRouter(
           protoMsg.key?.id
         ) {
           revokedIds.add(protoMsg.key.id);
+          if (rJid) mediaReferences.forget(rJid,protoMsg.key.id);
         } else if (
           (pType === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT ||
             (pType as unknown) === 14 ||
@@ -684,6 +688,12 @@ export function setupRouter(
         ) {
           editsByTargetId.set(protoMsg.key.id, protoMsg.editedMessage);
         }
+      }
+    }
+
+    for (const packet of rawMessages) {
+      if (packet.key?.remoteJid && packet.key.id && revokedIds.has(packet.key.id)) {
+        mediaReferences.forget(packet.key.remoteJid,packet.key.id);
       }
     }
 
@@ -4940,7 +4950,8 @@ export function setupRouter(
             case "fbm": {
               let request;
               try {
-                request = prepareMediaRequest(command as MediaCommand, args, msg, quoted);
+                request = prepareMediaRequest(command as MediaCommand, args, msg, command === "rvo"
+                  ? mediaReferences.resolve(chatId,contextInfo?.stanzaId,quoted) : quoted);
               } catch (error: any) {
                 await sock.sendMessage(chatId, {text: error.message}, replyOptions);
                 continue;
@@ -4962,7 +4973,7 @@ export function setupRouter(
                 });
                 if (!task.controller.signal.aborted && !isAbortError(error)) {
                   console.warn(`[Router] .${command} failed:`, error?.message || error);
-                  await sock.sendMessage(chatId, {text: command === "rvo"
+                  await sock.sendMessage(chatId, {text: error instanceof MediaCommandError ? error.message : command === "rvo"
                     ? "Media sekali lihat sudah tidak tersedia atau gagal diunduh. Bot hanya bisa mengirim ulang media yang masih bisa diakses."
                     : "Media belum berhasil diproses. Batas ukuran 128 MB; konversi MP3 membutuhkan video dengan audio. Unduhan membutuhkan tautan publik yang dapat diakses tanpa login. Jika masih gagal, kirim .report beserta deskripsinya."}, replyOptions);
                 }
