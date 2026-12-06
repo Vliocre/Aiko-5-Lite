@@ -1,3 +1,4 @@
+import {deviceBrowser, mainDeviceConfig, WhatsAppDeviceMode} from "./device-config";
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -285,7 +286,7 @@ export class WAConnection {
     }
   }
 
-  constructor(authDirName = "auth_info_baileys", private readonly showTerminalQr = true) {
+  constructor(authDirName = "auth_info_baileys", private readonly showTerminalQr = true, private readonly deviceMode: WhatsAppDeviceMode = "web") {
     this.authDir = path.resolve(process.cwd(), authDirName);
     installSignalSessionGuard();
   }
@@ -328,7 +329,7 @@ export class WAConnection {
 
   private async initialize(): Promise<WASocket> {
     try {
-      fs.mkdirSync(this.authDir, { recursive: true });
+      fs.mkdirSync(this.authDir, { recursive: true, mode: 0o700 });
       repairCorruptedSignalSessions(this.authDir);
       const silentLogger = pino({ level: "silent" });
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
@@ -343,7 +344,7 @@ export class WAConnection {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, silentLogger),
         },
-        browser: ["AIKO.OS", "Chrome", "1.0.0"],
+        browser: deviceBrowser(this.deviceMode),
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: true,
@@ -524,6 +525,7 @@ export class WAConnection {
 
   public getStatus() {
     return {
+      deviceMode: this.deviceMode,
       connected: this.isConnected,
       qrData: this.qrCode,
       uptime:
@@ -541,4 +543,5 @@ export class WAConnection {
     return this.sock;
   }
 }
-export const waConnection = new WAConnection();
+const mainDevice = mainDeviceConfig();
+export const waConnection = new WAConnection(mainDevice.authDir,true,mainDevice.mode);

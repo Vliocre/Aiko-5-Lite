@@ -86,3 +86,11 @@ Gunakan tautan publik, satu tautan per perintah. Batas unduhan baru 128 MB; MP3 
 `npm run setup:media` memasang yt-dlp versi 2026.12.06 dari rilis resminya dengan verifikasi SHA-256 ke `backend/tools/` (diabaikan Git). Mendukung Windows x64 dan Ubuntu Linux x64/arm64. FFmpeg dan Node 22 yang sudah ada digunakan untuk konversi dan ekstraksi YouTube. Jika memakai instalasi sendiri, isi `YT_DLP_PATH` dengan path absolut. Deployment otomatis ikut memasang dan memulihkan folder tools bersama runtime jika gagal. Versi yt-dlp dikunci di `backend/scripts/setup-media.cjs`; perbarui versi tersebut ketika situs sumber mengubah formatnya.
 
 Untuk `.rvo`, bot menyimpan descriptor unduhan pesan asli di RAM maksimal 10 menit / 256 pesan, tanpa mengunduh media otomatis. Ini mengatasi kutipan WhatsApp yang tidak menyertakan mediaKey. Setelah restart, pesan lama perlu dikirim ulang; pesan yang kunci medianya tidak pernah diterima bot tetap tidak bisa diunduh.
+
+## Uji Android companion untuk view-once
+
+Baileys dikunci pada 6.7.24. Script postinstall `scripts/setup-wa-android.cjs` menerapkan tiga perubahan handshake dari upstream PR https://github.com/WhiskeySockets/Baileys/pull/2201: platform ANDROID, tanpa webInfo, serta device props ANDROID_PHONE. Patch memeriksa versi dan pola sumber sebelum menulis, serta aman dijalankan ulang. Ini mode eksperimental; dukungan media sekali lihat tetap harus diuji dari perangkat pengirim.
+
+Sesi utama default `WA_DEVICE_MODE=web` memakai `auth_info_baileys/`. Siapkan sesi uji dengan `npm run build` lalu `npm run pair:android -- --code` di backend. Script memakai direktori `auth_info_baileys_android/` yang terpisah. Kode pairing (untuk nomor bot dari sesi web) tersedia di `data/android-pair/status.json`; QR cadangan tersedia di `data/android-pair/qr.png`. Berkas ini privat dan tidak masuk Git. Pairing berhenti setelah berhasil atau lima menit. Sesi uji tidak memasang router dan tidak membalas chat.
+
+Sesudah status `connected`, ubah `.env` menjadi `WA_DEVICE_MODE=android` lalu restart PM2. Status API menyertakan deviceMode. Jika uji gagal, set kembali `WA_DEVICE_MODE=web` dan restart; direktori sesi web tetap tersedia. Jangan menjalankan proses pairing bersamaan dengan bot utama yang sudah memakai direktori auth Android yang sama. Jangan logout sesi web selama pengujian Android.

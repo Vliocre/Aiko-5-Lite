@@ -9,12 +9,14 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "test": "tsx --test test/*.test.ts",
-    "setup:media": "node scripts/setup-media.cjs"
+    "setup:media": "node scripts/setup-media.cjs",
+    "postinstall": "node scripts/setup-wa-android.cjs",
+    "pair:android": "node scripts/pair-android.cjs"
   },
   "dependencies": {
     "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^6.7.9",
+    "@whiskeysockets/baileys": "6.7.24",
     "better-sqlite3": "^11.6.0",
     "cheerio": "^1.2.0",
     "dotenv": "^16.4.5",
