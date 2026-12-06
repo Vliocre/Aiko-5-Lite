@@ -15,6 +15,13 @@ ffmpeg.setFfmpegPath(ffmpegPath());
 
 /** Strict WhatsApp animated sticker ceiling (500 KB hard limit; keep 5 KB safety headroom). */
 export const MAX_ANIMATED_STICKER_BYTES = 495 * 1024;
+export const MAX_STICKER_SECONDS = 15;
+
+export function animationFrameDelays(frameCount: number, fps: number): number[] {
+  return Array.from({ length: frameCount }, (_, index) =>
+    Math.round((index + 1) * 1000 / fps) - Math.round(index * 1000 / fps),
+  );
+}
 
 export function isGifBuffer(buffer: Buffer): boolean {
   if (!Buffer.isBuffer(buffer) || buffer.length < 6) return false;
@@ -323,22 +330,24 @@ export async function videoToSticker(
   videoBuffer: Buffer,
   packName: string = "Anime Waifu",
   author: string = "AIKO.OS",
-  maxSeconds = 6,
+  maxSeconds = MAX_STICKER_SECONDS,
 ): Promise<Buffer> {
   if (!Buffer.isBuffer(videoBuffer) || videoBuffer.length === 0) {
     throw new Error("Buffer video/GIF kosong.");
   }
 
+  const clipSeconds = Number.isFinite(maxSeconds) ? Math.min(MAX_STICKER_SECONDS, Math.max(1, maxSeconds)) : MAX_STICKER_SECONDS;
   const randomId = `${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const ext = detectAnimatedInputExtension(videoBuffer);
   const tempInPath = path.join(os.tmpdir(), `aiko_in_${randomId}${ext}`);
 
   const tiers: Array<{ innerSize: number; fps: number; qualities: number[] }> = [
-    { innerSize: 512, fps: 15, qualities: [68, 52, 38] },
-    { innerSize: 512, fps: 12, qualities: [48, 34] },
-    { innerSize: 512, fps: 10, qualities: [36, 24] },
-    { innerSize: 384, fps: 10, qualities: [40, 26] },
-    { innerSize: 320, fps: 8, qualities: [34, 22, 14] },
+    { innerSize: 512, fps: 15, qualities: [72, 60, 48] },
+    { innerSize: 512, fps: 12, qualities: [60, 48] },
+    { innerSize: 512, fps: 10, qualities: [52, 40] },
+    { innerSize: 384, fps: 10, qualities: [50, 40] },
+    { innerSize: 320, fps: 8, qualities: [46, 36] },
+    { innerSize: 256, fps: 6, qualities: [44, 34] },
   ];
 
   try {
@@ -346,11 +355,12 @@ export async function videoToSticker(
 
     let bestSticker: Buffer | null = null;
     for (const tier of tiers) {
+      const targetFps = Math.min(tier.fps, Math.max(1, Math.floor(96 * 1024 * 1024 / (512 * 512 * 4 * clipSeconds))));
       const vf = [
         "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
         "setsar=1",
         `scale=${tier.innerSize}:${tier.innerSize}:force_original_aspect_ratio=decrease:flags=lanczos`,
-        `fps=${tier.fps}`,
+        `fps=${targetFps}`,
         "format=rgba",
         "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000",
       ].join(",");
@@ -363,7 +373,7 @@ export async function videoToSticker(
           "-i",
           tempInPath,
           "-t",
-          String(maxSeconds),
+          String(clipSeconds),
           "-an",
           "-vf",
           vf,
@@ -394,9 +404,8 @@ export async function videoToSticker(
         return addExifMetadata(singleWebp, packName, author);
       }
 
-      const trimmedRaw = Buffer.from(rawFrames.subarray(0, frameCount * frameBytes));
-      const delayMs = Math.max(20, Math.round(1000 / tier.fps));
-      const delays = Array<number>(frameCount).fill(delayMs);
+      const trimmedRaw = rawFrames.subarray(0, frameCount * frameBytes);
+      const delays = animationFrameDelays(frameCount, targetFps);
 
       const encodeAnimatedFrames = (rawBuf: Buffer, quality: number) =>
         sharp(rawBuf, {
@@ -469,7 +478,7 @@ export async function videoToSticker(
     }
 
     if (bestSticker && bestSticker.length > 0) {
-      return bestSticker;
+      throw new Error("Stiker masih melebihi 500 KB. Gunakan klip lebih pendek agar gambar tetap jelas.");
     }
     throw new Error("Tidak ada frame video/GIF yang bisa dibaca.");
   } catch (error) {

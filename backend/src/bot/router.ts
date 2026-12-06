@@ -484,20 +484,20 @@ export function setupRouter(
     if (content.imageMessage) {
       const buf = await downloadMedia(content.imageMessage, "image");
       if (content.imageMessage.mimetype?.toLowerCase() === "image/gif" || isGifBuffer(buf)) {
-        return videoToSticker(buf, undefined, undefined, 10);
+        return videoToSticker(buf, undefined, undefined, 15);
       }
       return imageToSticker(buf);
     }
     if (content.videoMessage) {
-      if (!content.videoMessage.gifPlayback && (content.videoMessage.seconds || 0) > 10) {
-        throw new Error("videonya maksimal 10 detik ya");
+      if (!content.videoMessage.gifPlayback && (content.videoMessage.seconds || 0) > 15) {
+        throw new Error("videonya maksimal 15 detik ya");
       }
-      return videoToSticker(await downloadMedia(content.videoMessage, "video"), undefined, undefined, 10);
+      return videoToSticker(await downloadMedia(content.videoMessage, "video"), undefined, undefined, 15);
     }
     if (content.documentMessage && isStickerDocument(content.documentMessage)) {
       const buf = await downloadMedia(content.documentMessage, "document");
       if (isGifDocument(content.documentMessage) || isGifBuffer(buf)) {
-        return videoToSticker(buf, undefined, undefined, 10);
+        return videoToSticker(buf, undefined, undefined, 15);
       }
       return imageToSticker(buf);
     }
@@ -521,7 +521,7 @@ export function setupRouter(
     if (content.imageMessage) {
       const buf = await downloadMedia(content.imageMessage, "image");
       if (content.imageMessage.mimetype?.toLowerCase() === "image/gif" || isGifBuffer(buf)) {
-        return videoToSticker(buf, packName, author);
+        return videoToSticker(buf, packName, author, 6);
       }
       return imageToSticker(buf, packName, author);
     }
@@ -529,12 +529,12 @@ export function setupRouter(
       if (!content.videoMessage.gifPlayback && (content.videoMessage.seconds || 0) > 6) {
         throw new Error("videonya maksimal 6 detik ya");
       }
-      return videoToSticker(await downloadMedia(content.videoMessage, "video"), packName, author);
+      return videoToSticker(await downloadMedia(content.videoMessage, "video"), packName, author, 6);
     }
     if (content.documentMessage && isStickerDocument(content.documentMessage)) {
       const buf = await downloadMedia(content.documentMessage, "document");
       if (isGifDocument(content.documentMessage) || isGifBuffer(buf)) {
-        return videoToSticker(buf, packName, author);
+        return videoToSticker(buf, packName, author, 6);
       }
       return imageToSticker(buf, packName, author);
     }
@@ -3048,7 +3048,7 @@ export function setupRouter(
                       ? [quoted!]
                       : []);
                 if (!media.length) {
-                  await sock.sendMessage(chatId, { text: "Kirim foto/GIF/video (maks. 10 detik) dengan caption .s, atau balas foto/GIF/album dengan .s. Untuk album, tunggu semua foto terkirim dulu ya." }, replyOptions);
+                  await sock.sendMessage(chatId, { text: "Kirim foto/GIF/video (maks. 15 detik) dengan caption .s, atau balas foto/GIF/album dengan .s. Untuk album, tunggu semua foto terkirim dulu ya." }, replyOptions);
                   continue;
                 }
                 if (media.length > 30) {
@@ -3089,7 +3089,7 @@ export function setupRouter(
                     });
                   }
                   if (!stickerTask.controller.signal.aborted && succeeded < media.length) {
-                    await sock.sendMessage(chatId, { text: `${succeeded}/${media.length} stiker berhasil. Sisanya gagal diproses; coba kirim ulang fotonya. Video maksimal 10 detik ya.` }, replyOptions);
+                    await sock.sendMessage(chatId, { text: `${succeeded}/${media.length} stiker berhasil. Sisanya gagal diproses; coba kirim ulang fotonya. Video maksimal 15 detik ya.` }, replyOptions);
                   }
                 } finally {
                   convertTasks.unregister(stickerTask.id);
@@ -3175,7 +3175,7 @@ export function setupRouter(
                 const stickerTarget = quotedSticker || directSticker;
                 const spokenPrompt = args.join(" ").trim();
 
-                // Flow 3 Step 1: Reply to a voice note / audio with `.sa` to stage audio clip (<=10s)
+                // Flow 3 Step 1: Reply to a voice note / audio with `.sa` to stage audio clip (<=15s)
                 if (quotedAudio && !videoTarget && !imageTarget && !stickerTarget) {
                   if (stickerRequests.has(chatId) || stickerRequests.size >= 2) {
                     await sock.sendMessage(
@@ -3220,13 +3220,13 @@ export function setupRouter(
                   continue;
                 }
 
-                // Flow 1: Video -> Smooth Animated Audio Sticker (default <=8s / full <=10s, custom `.sa 10` or `.sa 5-13`)
+                // Video clips use up to 15 seconds; explicit ranges select a segment of the source.
                 if (videoTarget) {
                   if ((videoTarget.seconds || 0) > 60) {
                     await sock.sendMessage(
                       chatId,
                       {
-                        text: "Videonya kepanjangan (maks. 60 detik). Kamu bisa potong sampai 10 detik, misalnya *.sa 10* atau *.sa 5-13* ya.",
+                        text: "Videonya kepanjangan (maks. 60 detik). Kamu bisa potong sampai 15 detik, misalnya *.sa 15* atau *.sa 5-13* ya.",
                       },
                       replyOptions,
                     );
@@ -3350,7 +3350,7 @@ export function setupRouter(
                 await sock.sendMessage(
                   chatId,
                   {
-                    text: "Cara bikin stiker audio pakai *.sa*:\n1. Kirim/balas video dengan *.sa* (hingga 10 detik tajam 512x512 <500KB + suaranya; pakai *.sa max* untuk prioritas FPS tertinggi 18-30fps ~3 detik, atau potong `.sa 5` / `.sa 5-15`)\n2. Balas pesan VN/audio dengan *.sa* dulu, lalu balas foto atau stiker dengan *.sa*",
+                    text: "Cara bikin stiker audio pakai *.sa*:\n1. Kirim/balas video dengan *.sa* (hingga 15 detik 512x512 <500KB + suaranya; pakai *.sa max* untuk prioritas FPS tertinggi 18-30fps ~3 detik, atau potong `.sa 5` / `.sa 5-15`)\n2. Balas pesan VN/audio dengan *.sa* dulu, lalu balas foto atau stiker dengan *.sa*",
                   },
                   replyOptions,
                 );

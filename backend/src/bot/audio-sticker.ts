@@ -14,15 +14,15 @@ import {
   proto,
 } from "@whiskeysockets/baileys";
 import type { Database } from "../db/database";
-import { addExifMetadata, watermarkSticker, StickerWatermarkSpec } from "./sticker";
+import { addExifMetadata, watermarkSticker, StickerWatermarkSpec, animationFrameDelays } from "./sticker";
 import { isAbortError, throwIfAborted } from "./cancel";
 
 const execFileAsync = promisify(execFile);
 
-export const AUDIO_STICKER_VIDEO_DEFAULT_SECONDS = 10;
-export const AUDIO_STICKER_VIDEO_MAX_SECONDS = 10;
+export const AUDIO_STICKER_VIDEO_DEFAULT_SECONDS = 15;
+export const AUDIO_STICKER_VIDEO_MAX_SECONDS = 15;
 export const AUDIO_STICKER_VIDEO_MAX_FPS_DEFAULT_SECONDS = 3;
-export const AUDIO_STICKER_STATIC_MAX_SECONDS = 10;
+export const AUDIO_STICKER_STATIC_MAX_SECONDS = 15;
 export const AUDIO_STICKER_VIDEO_MAX_FPS = 30;
 // WhatsApp enforces a strict 500KB (512,000B) cap on the animated WebP file itself
 // (audioMessage is uploaded independently on /mms/audio) and 100KB on static stickers.
@@ -557,9 +557,9 @@ function parseTimestampToken(raw: string): number | null {
 
 /**
  * Parses optional video clip arguments for `.sa` on videos:
- * - `.sa 10` / `.sa 5s` -> start=0, maxSeconds=clamped(1..10)
- * - `.sa 4-12` / `.sa 0:05-0:15` -> start=5, maxSeconds=clamped(end-start, 1..10)
- * - `.sa max` / `.sa max 5` / `.sa 3-10 max` -> native source FPS (up to 60fps) & q=75 without 500KB cap
+ * - `.sa 10` / `.sa 5s` -> start=0, maxSeconds=clamped(1..15)
+ * - `.sa 4-12` / `.sa 0:05-0:15` -> start=5, maxSeconds=clamped(end-start, 1..15)
+ * - `.sa max` prioritizes frame rate for a short clip within the sticker size budget.
  */
 export function parseAudioStickerVideoClipArg(
   rawArg: string,
@@ -652,7 +652,7 @@ export async function transcodeToStickerOpus(
           "-map_metadata",
           "-1",
           "-af",
-          "aresample=48000,asetpts=N/SR/TB",
+          "aresample=48000,aformat=channel_layouts=mono,alimiter=limit=0.89:level=false:attack=1:release=50,asetpts=N/SR/TB",
           "-ac",
           "1",
           "-ar",
@@ -660,7 +660,11 @@ export async function transcodeToStickerOpus(
           "-c:a",
           "libopus",
           "-b:a",
-          "48k",
+          "96k",
+          "-vbr",
+          "on",
+          "-compression_level",
+          "10",
           "-application",
           "audio",
           "-frame_duration",
@@ -753,8 +757,7 @@ async function compressImageToStaticSticker(
   packName: string,
   author: string,
 ): Promise<Buffer> {
-  const qualities = [78, 60, 44, 30, 18];
-  let best: Buffer | null = null;
+  const qualities = [85, 75, 65, 55, 45];
   for (const quality of qualities) {
     const raw = await sharp(imageBuffer)
       .resize(512, 512, {
@@ -764,12 +767,11 @@ async function compressImageToStaticSticker(
       .webp({ quality, effort: 5 })
       .toBuffer();
     const withExif = await addExifMetadata(raw, packName, author);
-    best = withExif;
     if (withExif.length <= MAX_STATIC_AUDIO_STICKER_WEBP_BYTES) {
       return withExif;
     }
   }
-  return best!;
+  throw new Error("Gambar stiker melebihi 100 KB. Coba gambar yang lebih sederhana.");
 }
 
 interface ProbedVideoMeta {
@@ -827,13 +829,12 @@ interface SmoothCrispTier {
 }
 
 /**
- * Converts a video clip into a synchronized smooth animated WebP sticker (up to 10s, strictly under
+ * Converts a video clip into a synchronized smooth animated WebP sticker (up to 15s, strictly under
  * WhatsApp's 500KB cap) + RFC 7845-compliant OGG Opus audio track.
  *
- * Uses light temporal denoising (`hqdn3d=1.5:1.5:12:12`) to stabilize static backgrounds +
+ * Uses light temporal denoising (`hqdn3d=1.2:1.2:1.2:1.2`) to stabilize static backgrounds +
  * `sharp` libwebp 1.6.0 WebPAnimEncoder with `smartDeblock: true` and adaptive square canvas
- * sizing (512 -> 384 -> 320 -> 288 -> 256) at crisp quality (q >= 28..70) so even 10-second videos
- * stay smooth (10-15 fps) without low-q pixel blocks or background delta trails.
+ * sizing (512 -> 384 -> 320 -> 288 -> 256) within a 512px canvas.
  */
 export async function videoToAudioStickerAssets(
   videoBuffer: Buffer,
@@ -894,12 +895,11 @@ export async function videoToAudioStickerAssets(
     const channels: 3 | 4 = isSquare ? 3 : 4;
     const pixFmt = isSquare ? "rgb24" : "rgba";
     const sourceMaxFps = Math.max(
-      10,
+      1,
       Math.min(clipOpts?.maxQuality ? AUDIO_STICKER_VIDEO_MAX_FPS : 24, Math.round(meta.fps)),
     );
 
-    // Smooth + crisp adaptive tiers: keeps q >= 28 (zero blocky burik) and smooth FPS (>=10-15fps on 10s,
-    // 16-24fps on <=5s, 20-30fps on `.sa max`) by pairing temporal denoising + WebPAnimEncoder + square scaling.
+    // Reduce frame rate and content size before resorting to stronger quantization.
     const tiers: SmoothCrispTier[] = clipOpts?.maxQuality
       ? [
           { fps: 30, size: 384, qualities: [55, 42] },
@@ -934,8 +934,8 @@ export async function videoToAudioStickerAssets(
               { fps: 12, size: 288, qualities: [36, 30] },
               { fps: 12, size: 256, qualities: [38, 30] },
               { fps: 10, size: 320, qualities: [36, 30] },
-              { fps: 10, size: 256, qualities: [36, 28] },
-              { fps: 8, size: 256, qualities: [34, 28] },
+              { fps: 10, size: 256, qualities: [42, 34] },
+              { fps: 8, size: 256, qualities: [40, 32] },
             ];
 
     let chosenWebp: Buffer | null = null;
@@ -944,16 +944,16 @@ export async function videoToAudioStickerAssets(
 
     for (const tier of tiers) {
       throwIfAborted(signal);
-      const targetFps = Math.min(tier.fps, sourceMaxFps);
+      const targetFps = Math.min(tier.fps, sourceMaxFps, Math.max(1, Math.floor(96 * 1024 * 1024 / (512 * 512 * channels * clipSeconds))));
       const tierKey = `${targetFps}@${tier.size}`;
       if (seenTierKeys.has(tierKey)) continue;
       seenTierKeys.add(tierKey);
 
       const vf =
-        `hqdn3d=1.5:1.5:12:12,` +
+        `hqdn3d=1.2:1.2:1.2:1.2,` +
         `scale=${tier.size}:${tier.size}:force_original_aspect_ratio=decrease:flags=lanczos,` +
         `fps=${targetFps},` +
-        `pad=${tier.size}:${tier.size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,` +
+        `pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,` +
         `format=${pixFmt}`;
 
       const { stdout: rawFrames } = await execFileAsync(
@@ -983,29 +983,28 @@ export async function videoToAudioStickerAssets(
         },
       );
 
-      const frameBytes = tier.size * tier.size * channels;
+      const frameBytes = 512 * 512 * channels;
       const frameCount = Math.floor(rawFrames.length / frameBytes);
       if (frameCount <= 0) continue;
 
       const trimmedRaw = rawFrames.subarray(0, frameCount * frameBytes);
-      const delayMs = Math.max(10, Math.round(1000 / targetFps));
-      const delays = Array<number>(frameCount).fill(delayMs);
+      const delays = animationFrameDelays(frameCount, targetFps);
 
       let fitFound = false;
       for (const quality of tier.qualities) {
         throwIfAborted(signal);
         const rawWebp = await sharp(trimmedRaw, {
           raw: {
-            width: tier.size,
-            height: tier.size * frameCount,
+            width: 512,
+            height: 512 * frameCount,
             channels,
-            pageHeight: tier.size,
+            pageHeight: 512,
           },
         })
           .webp({
             quality,
             effort: 4,
-            smartSubsample: false,
+            smartSubsample: true,
             smartDeblock: true,
             minSize: false,
             loop: 0,
@@ -1054,7 +1053,7 @@ export async function videoToAudioStickerAssets(
           "-q:v",
           "32",
           "-vf",
-          `scale=320:320:force_original_aspect_ratio=decrease:flags=lanczos,fps=10,${alphaPrefix}pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#00000000`,
+          `scale=320:320:force_original_aspect_ratio=decrease:flags=lanczos,fps=10,${alphaPrefix}pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000`,
           ...pixFmtArgs,
           "-loop",
           "0",
@@ -1071,13 +1070,16 @@ export async function videoToAudioStickerAssets(
       );
       throwIfAborted(signal);
       chosenWebp = addExifMetadata(await fsp.readFile(fallbackOutPath), packName, author);
-      chosenInfo = "ffmpeg-fallback 10fps 320x320";
+      chosenInfo = "ffmpeg-fallback 10fps 512x512";
     }
 
     console.log(
       `[AudioSticker] Encoded video clip (${effectiveDurationSec.toFixed(1)}s${safeStart > 0 ? ` @${safeStart}s` : ""}): ${chosenInfo}, webp=${chosenWebp.length}B, ogg=${audio.ogg.length}B`,
     );
 
+    if (chosenWebp.length > maxWebpBytes) {
+      throw new Error("Animasi masih melebihi 500 KB. Potong klip lebih pendek agar stiker tetap jelas.");
+    }
     const pngThumbnail = await buildStickerPngThumbnail(chosenWebp);
     return {
       webp: chosenWebp,
@@ -1091,7 +1093,7 @@ export async function videoToAudioStickerAssets(
 }
 
 /**
- * Prepares a static image or existing WebP sticker paired with an OGG Opus audio buffer (<= 10s),
+ * Prepares a static image or existing WebP sticker paired with an OGG Opus audio buffer (<= 15s),
  * guaranteeing output stays strictly below WhatsApp's sticker size limits.
  */
 export async function visualAndAudioToStickerAssets(

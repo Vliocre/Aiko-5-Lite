@@ -366,3 +366,17 @@ test("router .s supports WhatsApp gifPlayback video (>6s auto-trimmed), .gif doc
   }
 });
 
+
+
+test("GIF stickers keep the first 15 seconds with correct frame timing and size", async () => {
+  const pixels = Buffer.concat([Buffer.alloc(32 * 32 * 3, 40), Buffer.alloc(32 * 32 * 3, 180)]);
+  const gif = await sharp(pixels, { raw: {width:32, height:64, channels:3, pageHeight:32} })
+    .gif({delay:[7500,8500], loop:0}).toBuffer();
+  const sticker = await videoToSticker(gif);
+  const meta = await sharp(sticker, {animated:true}).metadata();
+  assert.equal(meta.width, 512);
+  assert.equal(meta.pageHeight, 512);
+  assert.ok(sticker.length <= MAX_ANIMATED_STICKER_BYTES);
+  const duration = meta.delay!.reduce((sum, delay) => sum + delay, 0);
+  assert.ok(Math.abs(duration - 15000) <= 100, String(duration));
+});

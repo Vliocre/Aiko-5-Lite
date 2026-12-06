@@ -14,6 +14,8 @@ import { Database } from "../src/db/database";
 import { setupRouter } from "../src/bot/router";
 import {
   AudioStickerPayload,
+  AUDIO_STICKER_STATIC_MAX_SECONDS,
+  AUDIO_STICKER_VIDEO_MAX_SECONDS,
   rememberSentAudioSticker,
   findSentAudioSticker,
   ExtendedMessage,
@@ -540,9 +542,9 @@ test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth
   assert.equal(parseAudioStickerVideoClipArg("halah nyocot"), null);
   assert.deepEqual(parseAudioStickerVideoClipArg("10"), { startSeconds: 0, maxSeconds: 10 });
   assert.deepEqual(parseAudioStickerVideoClipArg("5s"), { startSeconds: 0, maxSeconds: 5 });
-  assert.deepEqual(parseAudioStickerVideoClipArg("25"), { startSeconds: 0, maxSeconds: 10 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("25"), { startSeconds: 0, maxSeconds: 15 });
   assert.deepEqual(parseAudioStickerVideoClipArg("4-12"), { startSeconds: 4, maxSeconds: 8 });
-  assert.deepEqual(parseAudioStickerVideoClipArg("0:05-0:20"), { startSeconds: 5, maxSeconds: 10 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("0:05-0:20"), { startSeconds: 5, maxSeconds: 15 });
   assert.equal(parseAudioStickerVideoClipArg("12-4"), null);
   assert.deepEqual(parseAudioStickerVideoClipArg("max"), { maxQuality: true });
   assert.deepEqual(parseAudioStickerVideoClipArg("MAX 5"), { startSeconds: 0, maxSeconds: 5, maxQuality: true });
@@ -721,4 +723,58 @@ test("sent audio sticker descriptors survive database reopen and stay scoped to 
       assert.equal(findSentAudioSticker(reopened, "different@g.us", "message-id"), undefined);
     } finally { reopened.close(); }
   } finally { await fs.rm(folder, { recursive: true, force: true }); }
+});
+
+
+test("15-second audio stickers stay synchronized, decodable, and below the WebP size budget", async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-15-"));
+  const input = path.join(folder, "input.mp4");
+  try {
+    await execFileAsync(ffmpeg.path, [
+      "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=duration=16:size=160x160:rate=8",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=16",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", input,
+    ], { timeout: 30000, windowsHide: true });
+    const result = await videoToAudioStickerAssets(await fs.readFile(input));
+    const meta = await sharp(result.webp, { animated: true }).metadata();
+    assert.equal(AUDIO_STICKER_VIDEO_MAX_SECONDS, 15);
+    assert.equal(AUDIO_STICKER_STATIC_MAX_SECONDS, 15);
+    assert.equal(result.audio.seconds, 15);
+    assert.equal(meta.width, 512);
+    assert.equal(meta.pageHeight, 512);
+    assert.ok(result.webp.length < 500000);
+    const animationMs = meta.delay!.reduce((sum, delay) => sum + delay, 0);
+    assert.ok(Math.abs(animationMs - 15000) <= 100, String(animationMs));
+    assertValidRfc7845OggOpus(result.audio.ogg);
+    for (const page of [0, Math.floor(meta.pages! / 2), meta.pages! - 1]) {
+      const {info} = await sharp(result.webp, {page, pages:1}).raw().toBuffer({resolveWithObject:true});
+      assert.equal(info.width, 512);
+      assert.equal(info.height, 512);
+    }
+  } finally { await fs.rm(folder, {recursive:true, force:true}); }
+});
+
+test("music Opus encoding limits downmix peaks and trims audio to 15 seconds", async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-headroom-"));
+  const input = path.join(folder, "input.wav");
+  const output = path.join(folder, "output.ogg");
+  const pcm = path.join(folder, "output.pcm");
+  try {
+    await execFileAsync(ffmpeg.path, [
+      "-nostdin", "-y", "-f", "lavfi", "-i", "aevalsrc=0.9*sin(2*PI*440*t)+0.8*sin(2*PI*880*t):s=48000:d=16",
+      "-c:a", "pcm_f32le", input,
+    ], {timeout:30000, windowsHide:true});
+    const audio = await transcodeToStickerOpus(await fs.readFile(input), AUDIO_STICKER_STATIC_MAX_SECONDS, "wav");
+    assert.equal(audio.seconds, 15);
+    assertValidRfc7845OggOpus(audio.ogg);
+    await fs.writeFile(output, audio.ogg);
+    await execFileAsync(ffmpeg.path, ["-nostdin", "-y", "-i", output, "-ar", "48000", "-ac", "1", "-f", "s16le", pcm], {timeout:15000, windowsHide:true});
+    const samples = await fs.readFile(pcm);
+    let peak = 0;
+    for (let offset = 0; offset < samples.length; offset += 2) {
+      peak = Math.max(peak, Math.abs(samples.readInt16LE(offset)) / 32768);
+    }
+    assert.ok(peak <= 0.98, String(peak));
+    assert.ok(Math.abs(samples.length / 2 / 48000 - 15) < 0.02);
+  } finally { await fs.rm(folder, {recursive:true, force:true}); }
 });
