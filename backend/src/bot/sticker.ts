@@ -1,6 +1,6 @@
 import {runStickerWorker} from "./sticker-worker-client";
 import {throwIfAborted} from "./cancel";
-import sharp from "sharp";
+import sharp, { type Metadata, type OutputInfo, type WebpOptions } from "sharp";
 import ffmpeg from "fluent-ffmpeg";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import { execFile } from "node:child_process";
@@ -18,11 +18,119 @@ ffmpeg.setFfmpegPath(ffmpegPath());
 /** Strict WhatsApp animated sticker ceiling (500 KB hard limit; keep 5 KB safety headroom). */
 export const MAX_ANIMATED_STICKER_BYTES = 495 * 1024;
 export const MAX_STICKER_SECONDS = 15;
+/** Decoded raw frame memory ceiling inside the isolated sticker worker. */
+const MAX_RAW_ANIMATION_BYTES = 120 * 1024 * 1024;
+const MIN_ANIMATED_FRAME_DELAY_MS = 10;
 
 export function animationFrameDelays(frameCount: number, fps: number): number[] {
   return Array.from({ length: frameCount }, (_, index) =>
     Math.round((index + 1) * 1000 / fps) - Math.round(index * 1000 / fps),
   );
+}
+
+export interface AnimatedFramePlan {
+  indices: number[];
+  delays: number[];
+}
+
+export function thinFramePlan(
+  indices: number[],
+  delays: number[],
+  targetCount: number,
+): AnimatedFramePlan {
+  if (targetCount >= indices.length || indices.length <= 1) {
+    return { indices: [...indices], delays: [...delays] };
+  }
+  const safeTarget = Math.max(1, Math.floor(targetCount));
+  const keptIndices: number[] = [];
+  const keptDelays: number[] = [];
+  let lastBucket = -1;
+  for (let i = 0; i < indices.length; i++) {
+    const bucket = Math.floor((i * safeTarget) / indices.length);
+    if (bucket !== lastBucket) {
+      keptIndices.push(indices[i]);
+      keptDelays.push(delays[i]);
+      lastBucket = bucket;
+    } else {
+      keptDelays[keptDelays.length - 1] += delays[i];
+    }
+  }
+  return { indices: keptIndices, delays: keptDelays };
+}
+
+export function buildGifFramePlan(
+  rawDelays: number[] | undefined,
+  pageCount: number,
+  maxDurationMs: number,
+  maxFrames: number,
+): AnimatedFramePlan {
+  const safePages = Math.max(0, Math.floor(pageCount));
+  if (safePages === 0) return { indices: [], delays: [] };
+
+  const indices: number[] = [];
+  const delays: number[] = [];
+  let elapsedMs = 0;
+  for (let i = 0; i < safePages; i++) {
+    if (elapsedMs >= maxDurationMs) break;
+    const raw = rawDelays?.[i];
+    const normalized =
+      typeof raw === "number" && Number.isFinite(raw) && raw > 0
+        ? Math.max(MIN_ANIMATED_FRAME_DELAY_MS, Math.round(raw))
+        : 100;
+    if (elapsedMs + normalized <= maxDurationMs) {
+      indices.push(i);
+      delays.push(normalized);
+      elapsedMs += normalized;
+    } else {
+      const remaining = Math.max(MIN_ANIMATED_FRAME_DELAY_MS, Math.round(maxDurationMs - elapsedMs));
+      indices.push(i);
+      delays.push(remaining);
+      elapsedMs = maxDurationMs;
+      break;
+    }
+  }
+  if (indices.length > maxFrames) {
+    return thinFramePlan(indices, delays, maxFrames);
+  }
+  return { indices, delays };
+}
+
+export function ptsTimesToFrameDelays(
+  ptsTimes: number[],
+  frameCount: number,
+  fallbackDurationSec?: number,
+  fallbackFps = 30,
+): number[] {
+  if (frameCount <= 0) return [];
+  if (frameCount === 1) return [100];
+  if (ptsTimes.length < frameCount) {
+    const safeFps = Number.isFinite(fallbackFps) && fallbackFps > 0 ? fallbackFps : 30;
+    return animationFrameDelays(frameCount, safeFps).map((d) =>
+      Math.max(MIN_ANIMATED_FRAME_DELAY_MS, d),
+    );
+  }
+
+  const base = ptsTimes[0];
+  const delays: number[] = [];
+  let assignedMs = 0;
+  for (let i = 0; i < frameCount - 1; i++) {
+    const targetMs = Math.round((ptsTimes[i + 1] - base) * 1000);
+    const delay = Math.max(MIN_ANIMATED_FRAME_DELAY_MS, targetMs - assignedMs);
+    delays.push(delay);
+    assignedMs += delay;
+  }
+
+  const sorted = [...delays].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] || Math.round(1000 / Math.max(1, fallbackFps));
+  let lastDelay = median;
+  if (fallbackDurationSec && Number.isFinite(fallbackDurationSec) && fallbackDurationSec > 0) {
+    const remaining = Math.round(fallbackDurationSec * 1000) - assignedMs;
+    if (remaining >= MIN_ANIMATED_FRAME_DELAY_MS && remaining <= Math.max(median * 4, 15_000)) {
+      lastDelay = remaining;
+    }
+  }
+  delays.push(Math.max(MIN_ANIMATED_FRAME_DELAY_MS, lastDelay));
+  return delays;
 }
 
 export function isGifBuffer(buffer: Buffer): boolean {
@@ -338,6 +446,584 @@ export async function videoToSticker(
   return runStickerWorker("video",videoBuffer,{packName,author,maxSeconds},signal);
 }
 
+interface ProbedAnimatedVideoMeta {
+  durationSec: number | null;
+  width: number;
+  height: number;
+  displayWidth: number;
+  fps: number | null;
+}
+
+async function probeAnimatedVideoMetadata(
+  ffmpegBin: string,
+  inPath: string,
+  signal?: AbortSignal,
+): Promise<ProbedAnimatedVideoMeta> {
+  throwIfAborted(signal);
+  let stderr = "";
+  try {
+    const res = await execFileAsync(ffmpegBin, ["-hide_banner", "-i", inPath], {
+      timeout: 10_000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+      signal,
+    });
+    stderr = String(res.stderr || "");
+  } catch (err) {
+    throwIfAborted(signal);
+    stderr = String((err as { stderr?: string | Buffer })?.stderr || "");
+  }
+
+  let durationSec: number | null = null;
+  const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  if (durMatch) {
+    const parsed = Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      durationSec = parsed;
+    }
+  }
+
+  let width = 0;
+  let height = 0;
+  let displayWidth = 0;
+  let fps: number | null = null;
+  const vidLine = stderr.split(/\r?\n/).find((line) => /Stream\s+#\d+:\d+.*Video:/.test(line)) || "";
+  const dimMatch = vidLine.match(/,\s*(\d{2,5})x(\d{2,5})\b/);
+  if (dimMatch) {
+    width = Number(dimMatch[1]);
+    height = Number(dimMatch[2]);
+    displayWidth = width;
+    const sarMatch = vidLine.match(/\bSAR\s+(\d+):(\d+)\b/);
+    if (sarMatch) {
+      const sarNum = Number(sarMatch[1]);
+      const sarDen = Number(sarMatch[2]);
+      if (sarNum > 0 && sarDen > 0) {
+        displayWidth = Math.max(2, Math.round((width * sarNum) / sarDen));
+      }
+    }
+  }
+  const fpsMatch =
+    vidLine.match(/,\s*(\d+(?:\.\d+)?)\s*fps\b/) ||
+    vidLine.match(/,\s*(\d+(?:\.\d+)?)\s*tbr\b/);
+  if (fpsMatch) {
+    const parsed = Number(fpsMatch[1]);
+    if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 120) {
+      fps = parsed;
+    }
+  }
+
+  return { durationSec, width, height, displayWidth, fps };
+}
+
+async function encodeSingleFrameSticker(
+  rawFrame: Buffer,
+  channels: 3 | 4,
+  packName: string,
+  author: string,
+  tryLossless: boolean,
+): Promise<Buffer> {
+  const staticSoftCap = 100 * 1024;
+  if (tryLossless) {
+    const lossless = addExifMetadata(
+      await sharp(rawFrame, { raw: { width: 512, height: 512, channels } })
+        .webp({ lossless: true, effort: 4 })
+        .toBuffer(),
+      packName,
+      author,
+    );
+    if (lossless.length <= staticSoftCap) return lossless;
+  }
+  for (const quality of [92, 80]) {
+    const webp = addExifMetadata(
+      await sharp(rawFrame, { raw: { width: 512, height: 512, channels } })
+        .webp({ quality, effort: 4 })
+        .toBuffer(),
+      packName,
+      author,
+    );
+    if (webp.length <= staticSoftCap || quality === 80) return webp;
+  }
+  // Unreachable because the loop returns on quality === 80
+  throw new Error("Gagal encode frame tunggal stiker.");
+}
+
+async function encodeRawFramesToFitBudget(
+  rawBuf: Buffer,
+  frameCount: number,
+  channels: 3 | 4,
+  delays: number[],
+  packName: string,
+  author: string,
+  options: {
+    tryLossless: boolean;
+    maxQuality: number;
+    minQuality: number;
+    effort?: number;
+    signal?: AbortSignal;
+  },
+): Promise<{ sticker: Buffer | null; smallest: Buffer | null }> {
+  const frameBytes = 512 * 512 * channels;
+  const effort = options.effort ?? (frameCount > 60 ? 3 : 4);
+  let smallest: Buffer | null = null;
+  let nudgedRaw: Buffer | null = null;
+
+  const trackSmallest = (candidate: Buffer) => {
+    if (!smallest || candidate.length < smallest.length) {
+      smallest = candidate;
+    }
+  };
+
+  const ensureAnimated = async (webp: Buffer): Promise<Buffer> => {
+    if (frameCount <= 1 || isAnimatedWebpBuffer(webp)) return webp;
+    // libwebp's WebPAnimEncoder collapses 100%-identical frames (e.g. solid-color clips)
+    // into a single static frame; nudge 1 opaque pixel LSB on frame 1 so multi-frame videos
+    // stay genuine animated WebP containers without any visible change.
+    if (!nudgedRaw) {
+      nudgedRaw = Buffer.from(rawBuf);
+      const frame1Offset = frameBytes;
+      for (let p = 0; p < frameBytes; p += channels) {
+        if (channels === 3 || nudgedRaw[frame1Offset + p + 3] > 0) {
+          const cur = nudgedRaw[frame1Offset + p + 2];
+          nudgedRaw[frame1Offset + p + 2] = cur === 255 ? 254 : cur + 1;
+          break;
+        }
+      }
+    }
+    return sharp(nudgedRaw, {
+      raw: {
+        width: 512,
+        height: 512 * frameCount,
+        channels,
+        pageHeight: 512,
+      },
+    })
+      .webp({
+        lossless: true,
+        effort: 2,
+        minSize: false,
+        loop: 0,
+        delay: delays,
+      })
+      .toBuffer();
+  };
+
+  const encodeWith = async (webpOpts: WebpOptions): Promise<Buffer> => {
+    throwIfAborted(options.signal);
+    let rawWebp: Buffer = await sharp(rawBuf, {
+      raw: {
+        width: 512,
+        height: 512 * frameCount,
+        channels,
+        pageHeight: 512,
+      },
+    })
+      .webp({
+        ...webpOpts,
+        minSize: false,
+        loop: 0,
+        delay: delays,
+      })
+      .toBuffer();
+    rawWebp = await ensureAnimated(rawWebp);
+    const withExif = addExifMetadata(rawWebp, packName, author);
+    trackSmallest(withExif);
+    return withExif;
+  };
+
+  if (options.tryLossless) {
+    const fastLossless = await encodeWith({
+      lossless: true,
+      effort: frameCount <= 16 ? 4 : 1,
+    });
+    if (fastLossless.length <= MAX_ANIMATED_STICKER_BYTES) {
+      return { sticker: fastLossless, smallest };
+    }
+    if (frameCount > 16 && fastLossless.length <= MAX_ANIMATED_STICKER_BYTES * 1.18) {
+      const tightLossless = await encodeWith({
+        lossless: true,
+        effort: 5,
+      });
+      if (tightLossless.length <= MAX_ANIMATED_STICKER_BYTES) {
+        return { sticker: tightLossless, smallest };
+      }
+    }
+  }
+
+  const encodeLossy = (quality: number) =>
+    encodeWith({
+      quality,
+      effort,
+      smartDeblock: quality < 75,
+    });
+
+  const qMax = Math.max(options.minQuality, Math.min(98, options.maxQuality));
+  const qMin = Math.max(20, Math.min(qMax, options.minQuality));
+  const qProbe = Math.max(qMin, Math.min(qMax, 90));
+
+  const probeSticker = await encodeLossy(qProbe);
+  if (probeSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
+    if (qMax > qProbe && probeSticker.length <= MAX_ANIMATED_STICKER_BYTES * 0.78) {
+      const topSticker = await encodeLossy(qMax);
+      if (topSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
+        return { sticker: topSticker, smallest };
+      }
+    }
+    return { sticker: probeSticker, smallest };
+  }
+
+  if (qProbe === qMin) {
+    return { sticker: null, smallest };
+  }
+
+  const ratio = probeSticker.length / MAX_ANIMATED_STICKER_BYTES;
+  if (ratio > 2.6) {
+    const minSticker = await encodeLossy(qMin);
+    if (minSticker.length > MAX_ANIMATED_STICKER_BYTES) {
+      return { sticker: null, smallest };
+    }
+    if (minSticker.length <= MAX_ANIMATED_STICKER_BYTES * 0.82 && qProbe - qMin >= 16) {
+      const midQ = Math.round((qMin + qProbe) / 2);
+      const midSticker = await encodeLossy(midQ);
+      if (midSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
+        return { sticker: midSticker, smallest };
+      }
+    }
+    return { sticker: minSticker, smallest };
+  }
+
+  const stepDown = ratio <= 1.25 ? 12 : ratio <= 1.65 ? 22 : 34;
+  const qNext = Math.max(qMin, qProbe - stepDown);
+  const nextSticker = await encodeLossy(qNext);
+  if (nextSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
+    if (nextSticker.length <= MAX_ANIMATED_STICKER_BYTES * 0.84 && qProbe - qNext >= 10) {
+      const refQ = Math.round((qNext + qProbe) / 2);
+      const refSticker = await encodeLossy(refQ);
+      if (refSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
+        return { sticker: refSticker, smallest };
+      }
+    }
+    return { sticker: nextSticker, smallest };
+  }
+
+  if (qNext > qMin && !(nextSticker.length > MAX_ANIMATED_STICKER_BYTES * 1.45 && qNext - qMin <= 16)) {
+    const minSticker = await encodeLossy(qMin);
+    if (minSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
+      if (minSticker.length <= MAX_ANIMATED_STICKER_BYTES * 0.84 && qNext - qMin >= 14) {
+        const refQ = Math.round((qMin + qNext) / 2);
+        const refSticker = await encodeLossy(refQ);
+        if (refSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
+          return { sticker: refSticker, smallest };
+        }
+      }
+      return { sticker: minSticker, smallest };
+    }
+  }
+
+  return { sticker: null, smallest };
+}
+
+async function encodeNativeAnimatedImageSticker(
+  inputBuffer: Buffer,
+  packName: string,
+  author: string,
+  clipSeconds: number,
+  signal?: AbortSignal,
+): Promise<{ sticker: Buffer | null; smallest: Buffer | null } | null> {
+  throwIfAborted(signal);
+  let meta: Metadata;
+  try {
+    meta = await sharp(inputBuffer, { animated: true }).metadata();
+  } catch {
+    return null;
+  }
+
+  const pageCount = meta.pages || 1;
+  const srcW = meta.width || 0;
+  const srcH = meta.pageHeight || meta.height || 0;
+  if (srcW <= 0 || srcH <= 0) return null;
+
+  const maxDurationMs = Math.round(clipSeconds * 1000);
+
+  // Zero-reencode fast path for animated WebP inputs that already satisfy WhatsApp's spec.
+  if (isAnimatedWebpBuffer(inputBuffer) && pageCount > 1 && srcW === 512 && srcH === 512) {
+    const fullDelays = Array.from({ length: pageCount }, (_, i) => {
+      const raw = meta.delay?.[i];
+      return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+        ? Math.max(MIN_ANIMATED_FRAME_DELAY_MS, Math.round(raw))
+        : 100;
+    });
+    const totalMs = fullDelays.reduce((sum, d) => sum + d, 0);
+    if (totalMs <= maxDurationMs + 50) {
+      const direct = addExifMetadata(inputBuffer, packName, author);
+      if (direct.length <= MAX_ANIMATED_STICKER_BYTES) {
+        return { sticker: direct, smallest: direct };
+      }
+    }
+  }
+
+  if (pageCount <= 1) {
+    const rawSingle = await sharp(inputBuffer, { animated: false, page: 0 })
+      .resize(512, 512, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
+      .ensureAlpha()
+      .raw()
+      .toBuffer();
+    const sticker = await encodeSingleFrameSticker(rawSingle, 4, packName, author, true);
+    return { sticker, smallest: sticker };
+  }
+
+  const maxRgbaFrames = Math.max(2, Math.floor(MAX_RAW_ANIMATION_BYTES / (512 * 512 * 4)));
+  const basePlan = buildGifFramePlan(meta.delay, pageCount, maxDurationMs, maxRgbaFrames);
+  if (basePlan.indices.length === 0) return null;
+
+  const pagesToLoad = basePlan.indices[basePlan.indices.length - 1] + 1;
+  const decodedInputBytes = srcW * srcH * 4 * pagesToLoad;
+  if (decodedInputBytes > MAX_RAW_ANIMATION_BYTES) {
+    // Very high-resolution multi-frame GIF/WebP: let FFmpeg stream-scale in bounded memory.
+    return null;
+  }
+
+  throwIfAborted(signal);
+  let decodedAll: { data: Buffer; info: OutputInfo };
+  try {
+    decodedAll = await sharp(inputBuffer, { animated: true, pages: pagesToLoad })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+  } catch {
+    return null;
+  }
+
+  const decodedW = decodedAll.info.width;
+  const decodedH = srcH;
+  const decodedPages = Math.floor(decodedAll.info.height / decodedH);
+  if (decodedW <= 0 || decodedH <= 0 || decodedPages <= basePlan.indices[basePlan.indices.length - 1]) {
+    return null;
+  }
+  const srcFrameBytes = decodedW * decodedH * 4;
+
+  const buildStackedFrames = async (plan: AnimatedFramePlan, innerSize: number): Promise<Buffer> => {
+    const isContiguousFull =
+      plan.indices.length === decodedPages &&
+      plan.indices[0] === 0 &&
+      plan.indices[plan.indices.length - 1] === decodedPages - 1;
+    if (innerSize === 512 && decodedW === 512 && decodedH === 512 && isContiguousFull) {
+      return decodedAll.data.subarray(0, decodedPages * srcFrameBytes);
+    }
+
+    const frames: Buffer[] = [];
+    for (const idx of plan.indices) {
+      throwIfAborted(signal);
+      const slice = decodedAll.data.subarray(idx * srcFrameBytes, (idx + 1) * srcFrameBytes);
+      if (innerSize === 512 && decodedW === 512 && decodedH === 512) {
+        frames.push(slice);
+      } else if (innerSize >= 512 || Math.max(decodedW, decodedH) <= innerSize) {
+        frames.push(
+          await sharp(slice, { raw: { width: decodedW, height: decodedH, channels: 4 } })
+            .resize(512, 512, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
+            .raw()
+            .toBuffer(),
+        );
+      } else {
+        const softened = await sharp(slice, { raw: { width: decodedW, height: decodedH, channels: 4 } })
+          .resize(innerSize, innerSize, { fit: "inside" })
+          .raw()
+          .toBuffer({ resolveWithObject: true });
+        frames.push(
+          await sharp(softened.data, {
+            raw: { width: softened.info.width, height: softened.info.height, channels: 4 },
+          })
+            .resize(512, 512, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
+            .raw()
+            .toBuffer(),
+        );
+      }
+    }
+    return Buffer.concat(frames);
+  };
+
+  if (basePlan.indices.length === 1) {
+    const rawSingle = await buildStackedFrames(basePlan, 512);
+    const sticker = await encodeSingleFrameSticker(rawSingle, 4, packName, author, true);
+    return { sticker, smallest: sticker };
+  }
+
+  const totalDurationSec = Math.max(
+    0.1,
+    basePlan.delays.reduce((sum, d) => sum + d, 0) / 1000,
+  );
+  const nativeFps = basePlan.indices.length / totalDurationSec;
+  const maxSrcDim = Math.max(decodedW, decodedH);
+
+  const plansToTry: Array<{
+    plan: AnimatedFramePlan;
+    innerSize: number;
+    tryLossless: boolean;
+    maxQuality: number;
+    minQuality: number;
+    maxPrevOvershoot?: number;
+  }> = [
+    {
+      plan: basePlan,
+      innerSize: 512,
+      tryLossless: basePlan.indices.length <= 90,
+      maxQuality: 96,
+      minQuality: 44,
+    },
+  ];
+
+  if (maxSrcDim > 384) {
+    plansToTry.push({ plan: basePlan, innerSize: 384, tryLossless: false, maxQuality: 68, minQuality: 38, maxPrevOvershoot: 1.32 });
+  }
+  if (maxSrcDim > 320) {
+    plansToTry.push({ plan: basePlan, innerSize: 320, tryLossless: false, maxQuality: 62, minQuality: 36, maxPrevOvershoot: 1.52 });
+  }
+
+  const fallbackSteps: Array<{ fps: number; innerSize: number; maxQuality: number; minQuality: number }> = [
+    { fps: 20, innerSize: 384, maxQuality: 74, minQuality: 38 },
+    { fps: 15, innerSize: 384, maxQuality: 68, minQuality: 36 },
+    { fps: 12, innerSize: 320, maxQuality: 60, minQuality: 34 },
+    { fps: 10, innerSize: 320, maxQuality: 54, minQuality: 32 },
+    { fps: 8, innerSize: 288, maxQuality: 48, minQuality: 30 },
+    { fps: 6, innerSize: 256, maxQuality: 44, minQuality: 28 },
+    { fps: 4, innerSize: 256, maxQuality: 42, minQuality: 26 },
+  ];
+
+  const seenKeys = new Set<string>(
+    plansToTry.map((entry) => `${entry.plan.indices.length}@${Math.min(entry.innerSize, maxSrcDim)}`),
+  );
+  for (const step of fallbackSteps) {
+    const targetFrames = Math.max(2, Math.round(totalDurationSec * step.fps));
+    const effectiveInner = Math.min(step.innerSize, maxSrcDim);
+    const plan =
+      targetFrames < basePlan.indices.length && step.fps < nativeFps * 0.95
+        ? thinFramePlan(basePlan.indices, basePlan.delays, targetFrames)
+        : basePlan;
+    const key = `${plan.indices.length}@${effectiveInner}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    plansToTry.push({
+      plan,
+      innerSize: step.innerSize,
+      tryLossless: false,
+      maxQuality: step.maxQuality,
+      minQuality: step.minQuality,
+    });
+  }
+
+  let smallest: Buffer | null = null;
+  let lastNativeSmallestBytes: number | null = null;
+  for (const entry of plansToTry) {
+    throwIfAborted(signal);
+    if (
+      entry.maxPrevOvershoot !== undefined &&
+      lastNativeSmallestBytes !== null &&
+      lastNativeSmallestBytes > MAX_ANIMATED_STICKER_BYTES * entry.maxPrevOvershoot
+    ) {
+      continue;
+    }
+    const stacked = await buildStackedFrames(entry.plan, entry.innerSize);
+    const res = await encodeRawFramesToFitBudget(
+      stacked,
+      entry.plan.indices.length,
+      4,
+      entry.plan.delays,
+      packName,
+      author,
+      {
+        tryLossless: entry.tryLossless,
+        maxQuality: entry.maxQuality,
+        minQuality: entry.minQuality,
+        signal,
+      },
+    );
+    if (res.smallest) {
+      if (entry.plan === basePlan) {
+        lastNativeSmallestBytes = res.smallest.length;
+      }
+      if (!smallest || res.smallest.length < smallest.length) {
+        smallest = res.smallest;
+      }
+    }
+    if (res.sticker) {
+      return { sticker: res.sticker, smallest };
+    }
+  }
+
+  return { sticker: null, smallest };
+}
+
+async function extractFfmpegVideoFrames(
+  tempInPath: string,
+  clipSeconds: number,
+  innerSize: number,
+  channels: 3 | 4,
+  options: {
+    fps: number | null;
+    maxFrames?: number;
+    includeShowinfo?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ rawFrames: Buffer; frameCount: number; ptsTimes: number[] }> {
+  const pixFmt = channels === 3 ? "rgb24" : "rgba";
+  const vfParts = [
+    ...(options.fps !== null ? [`fps=${options.fps}`] : []),
+    "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
+    "setsar=1",
+    ...(innerSize < 512
+      ? [`scale=${innerSize}:${innerSize}:force_original_aspect_ratio=decrease:flags=lanczos`]
+      : []),
+    "scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos",
+    `format=${pixFmt}`,
+    ...(channels === 4
+      ? ["pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000"]
+      : ["scale=512:512:flags=lanczos"]),
+    ...(options.includeShowinfo ? ["showinfo"] : []),
+  ];
+
+  const args = [
+    "-nostdin",
+    "-y",
+    "-i",
+    tempInPath,
+    "-t",
+    String(clipSeconds),
+    "-an",
+    ...(options.fps === null ? ["-vsync", "0"] : []),
+    ...(options.maxFrames ? ["-frames:v", String(options.maxFrames)] : []),
+    "-vf",
+    vfParts.join(","),
+    "-f",
+    "rawvideo",
+    "-pix_fmt",
+    pixFmt,
+    "pipe:1",
+  ];
+
+  const { stdout, stderr } = await execFileAsync(ffmpegPath(), args, {
+    encoding: "buffer",
+    timeout: 45_000,
+    signal: options.signal,
+    maxBuffer: 256 * 1024 * 1024,
+    windowsHide: true,
+  });
+
+  const frameBytes = 512 * 512 * channels;
+  const frameCount = Math.floor(stdout.length / frameBytes);
+  const ptsTimes: number[] = [];
+  if (options.includeShowinfo && stderr && stderr.length > 0) {
+    const stderrText = stderr.toString("utf8");
+    for (const match of stderrText.matchAll(/pts_time:\s*(-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)/gi)) {
+      const value = Number(match[1]);
+      if (Number.isFinite(value)) ptsTimes.push(value);
+    }
+  }
+  return {
+    rawFrames: stdout.subarray(0, frameCount * frameBytes),
+    frameCount,
+    ptsTimes,
+  };
+}
+
 export async function encodeVideoSticker(
   videoBuffer: Buffer,
   packName: string = "Anime Waifu",
@@ -355,142 +1041,185 @@ export async function encodeVideoSticker(
   const ext = detectAnimatedInputExtension(videoBuffer);
   const tempInPath = path.join(os.tmpdir(), `aiko_in_${randomId}${ext}`);
 
-  const tiers: Array<{ innerSize: number; fps: number; qualities: number[] }> = [
-    { innerSize: 512, fps: 15, qualities: [72, 60, 48] },
-    { innerSize: 512, fps: 12, qualities: [60, 48] },
-    { innerSize: 512, fps: 10, qualities: [52, 40] },
-    { innerSize: 384, fps: 10, qualities: [50, 40] },
-    { innerSize: 320, fps: 8, qualities: [46, 36] },
-    { innerSize: 256, fps: 6, qualities: [44, 34] },
-  ];
-
   try {
-    await fs.promises.writeFile(tempInPath, videoBuffer);
-
     let bestSticker: Buffer | null = null;
-    for (const tier of tiers) {
-      throwIfAborted(signal);
-      const targetFps = Math.min(tier.fps, Math.max(1, Math.floor(96 * 1024 * 1024 / (512 * 512 * 4 * clipSeconds))));
-      const vf = [
-        "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
-        "setsar=1",
-        `scale=${tier.innerSize}:${tier.innerSize}:force_original_aspect_ratio=decrease:flags=lanczos`,
-        `fps=${targetFps}`,
-        "format=rgba",
-        "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000",
-      ].join(",");
 
-      const { stdout: rawFrames } = await execFileAsync(
-        ffmpegPath(),
-        [
-          "-nostdin",
-          "-y",
-          "-i",
-          tempInPath,
-          "-t",
-          String(clipSeconds),
-          "-an",
-          "-vf",
-          vf,
-          "-f",
-          "rawvideo",
-          "-pix_fmt",
-          "rgba",
-          "pipe:1",
-        ],
-        {
-          encoding: "buffer",
-          timeout: 45_000,
-          signal,
-          maxBuffer: 256 * 1024 * 1024,
-          windowsHide: true,
-        },
+    // Preserve 100% original GIF / animated WebP frames and per-frame delays directly via sharp.
+    if (isGifBuffer(videoBuffer) || isAnimatedWebpBuffer(videoBuffer)) {
+      const nativeResult = await encodeNativeAnimatedImageSticker(
+        videoBuffer,
+        packName,
+        author,
+        clipSeconds,
+        signal,
       );
-
-      const frameBytes = 512 * 512 * 4;
-      const frameCount = Math.floor(rawFrames.length / frameBytes);
-      if (frameCount <= 0) continue;
-
-      if (frameCount === 1) {
-        const singleWebp = await sharp(rawFrames.subarray(0, frameBytes), {
-          raw: { width: 512, height: 512, channels: 4 },
-        })
-          .webp({ quality: 80, effort: 4 })
-          .toBuffer();
-        return addExifMetadata(singleWebp, packName, author);
+      if (nativeResult?.sticker) {
+        return nativeResult.sticker;
       }
+      if (nativeResult?.smallest) {
+        bestSticker = nativeResult.smallest;
+      }
+      // If native path decoded the GIF cleanly and exhausted all quality/size/FPS tiers,
+      // avoid re-running FFmpeg unnecessarily; only fall back to FFmpeg when nativeResult === null.
+      if (nativeResult !== null) {
+        if (bestSticker && bestSticker.length > 0) {
+          throw new Error("Stiker masih melebihi 500 KB. Gunakan klip lebih pendek agar gambar tetap jelas.");
+        }
+        throw new Error("Tidak ada frame video/GIF yang bisa dibaca.");
+      }
+    }
 
-      const trimmedRaw = rawFrames.subarray(0, frameCount * frameBytes);
-      const delays = animationFrameDelays(frameCount, targetFps);
+    await fs.promises.writeFile(tempInPath, videoBuffer);
+    const meta = await probeAnimatedVideoMetadata(ffmpegPath(), tempInPath, signal);
+    const effectiveDurationSec =
+      meta.durationSec !== null ? Math.min(clipSeconds, Math.max(0.1, meta.durationSec)) : clipSeconds;
+    const isSquareOpaque =
+      ext === ".mp4" && meta.displayWidth > 0 && meta.height > 0 && meta.displayWidth === meta.height;
+    const channels: 3 | 4 = isSquareOpaque ? 3 : 4;
+    const frameBytes = 512 * 512 * channels;
+    const maxRawFrames = Math.max(2, Math.floor(MAX_RAW_ANIMATION_BYTES / frameBytes));
+    const sourceFps = meta.fps ?? 30;
+    const maxSrcDim = Math.max(meta.displayWidth, meta.height) || 512;
 
-      const encodeAnimatedFrames = (rawBuf: Buffer, quality: number) =>
-        sharp(rawBuf, {
-          raw: {
-            width: 512,
-            height: 512 * frameCount,
-            channels: 4,
-            pageHeight: 512,
-          },
-        })
-          .webp({
-            quality,
-            effort: 4,
-            smartDeblock: true,
-            minSize: false,
-            loop: 0,
-            delay: delays,
-          })
-          .toBuffer();
+    let nativePassthroughEffectiveFps: number | null = null;
+    let nativeMinInnerTried: number | null = null;
 
-      for (const quality of tier.qualities) {
+    // Stage 1: Native passthrough (-vsync 0 + showinfo) — preserves 100% original frames & exact VFR/CFR timing.
+    const estimatedNativeFrames = Math.ceil(effectiveDurationSec * sourceFps);
+    if (estimatedNativeFrames <= maxRawFrames) {
+      const nativeInnerSteps: Array<{
+        innerSize: number;
+        maxQuality: number;
+        minQuality: number;
+        maxPrevOvershoot: number;
+      }> = [
+        { innerSize: 512, maxQuality: 96, minQuality: 44, maxPrevOvershoot: Infinity },
+        ...(maxSrcDim > 384 ? [{ innerSize: 384, maxQuality: 68, minQuality: 38, maxPrevOvershoot: 1.32 }] : []),
+        ...(maxSrcDim > 320 ? [{ innerSize: 320, maxQuality: 62, minQuality: 36, maxPrevOvershoot: 1.52 }] : []),
+      ];
+
+      let lastNativeSmallestBytes: number | null = null;
+      for (const step of nativeInnerSteps) {
         throwIfAborted(signal);
-        let rawWebp = await encodeAnimatedFrames(trimmedRaw, quality);
-
-        // libwebp's WebPAnimEncoder collapses 100%-identical frames (e.g. solid-color clips)
-        // into a single static frame; nudge 1 opaque pixel LSB on frame 1 so multi-frame videos
-        // stay genuine animated WebP containers without any visible change.
-        if (frameCount > 1 && !isAnimatedWebpBuffer(rawWebp)) {
-          const frame1Offset = frameBytes;
-          let nudged = false;
-          for (let p = 0; p < frameBytes; p += 4) {
-            if (trimmedRaw[frame1Offset + p + 3] > 0) {
-              const cur = trimmedRaw[frame1Offset + p + 2];
-              trimmedRaw[frame1Offset + p + 2] = cur === 255 ? 254 : cur + 1;
-              nudged = true;
-              break;
-            }
-          }
-          if (nudged) {
-            rawWebp = await sharp(trimmedRaw, {
-              raw: {
-                width: 512,
-                height: 512 * frameCount,
-                channels: 4,
-                pageHeight: 512,
-              },
-            })
-              .webp({
-                lossless: true,
-                effort: 2,
-                minSize: false,
-                loop: 0,
-                delay: delays,
-              })
-              .toBuffer();
-          }
+        if (
+          lastNativeSmallestBytes !== null &&
+          lastNativeSmallestBytes > MAX_ANIMATED_STICKER_BYTES * step.maxPrevOvershoot
+        ) {
+          continue;
         }
-
-        const withExif = addExifMetadata(rawWebp, packName, author);
-        if (!bestSticker || withExif.length < bestSticker.length) {
-          bestSticker = withExif;
-        }
-        if (withExif.length <= MAX_ANIMATED_STICKER_BYTES) {
-          return withExif;
-        }
-        // If far over budget at this FPS/size, skip lower qualities and step down a tier immediately
-        if (withExif.length > MAX_ANIMATED_STICKER_BYTES * 1.3) {
+        const extracted = await extractFfmpegVideoFrames(tempInPath, clipSeconds, step.innerSize, channels, {
+          fps: null,
+          maxFrames: maxRawFrames + 1,
+          includeShowinfo: true,
+          signal,
+        });
+        if (extracted.frameCount <= 0) break;
+        if (extracted.frameCount > maxRawFrames) {
+          // Unexpected VFR burst exceeded raw frame memory budget; fall through to FPS-capped tiers.
           break;
         }
+        if (extracted.frameCount === 1) {
+          return encodeSingleFrameSticker(extracted.rawFrames, channels, packName, author, true);
+        }
+
+        const delays = ptsTimesToFrameDelays(
+          extracted.ptsTimes,
+          extracted.frameCount,
+          effectiveDurationSec,
+          sourceFps,
+        );
+        const totalSec = Math.max(0.1, delays.reduce((sum, d) => sum + d, 0) / 1000);
+        nativePassthroughEffectiveFps = extracted.frameCount / totalSec;
+        nativeMinInnerTried = step.innerSize;
+
+        const res = await encodeRawFramesToFitBudget(
+          extracted.rawFrames,
+          extracted.frameCount,
+          channels,
+          delays,
+          packName,
+          author,
+          {
+            tryLossless: step.innerSize === 512 && extracted.frameCount <= 45,
+            maxQuality: step.maxQuality,
+            minQuality: step.minQuality,
+            signal,
+          },
+        );
+        if (res.smallest) {
+          lastNativeSmallestBytes = res.smallest.length;
+          if (!bestSticker || res.smallest.length < bestSticker.length) {
+            bestSticker = res.smallest;
+          }
+        }
+        if (res.sticker) {
+          return res.sticker;
+        }
+      }
+    }
+
+    // Stage 2: Smooth FPS-capped fallback tiers (bounded by ACTUAL effectiveDurationSec, never hardcoded 15s).
+    const maxSafeFps = Math.max(
+      1,
+      Math.floor(MAX_RAW_ANIMATION_BYTES / (frameBytes * effectiveDurationSec)),
+    );
+    const fallbackTiers: Array<{ innerSize: number; fps: number; maxQuality: number; minQuality: number }> = [
+      { innerSize: 512, fps: 24, maxQuality: 84, minQuality: 42 },
+      { innerSize: 384, fps: 20, maxQuality: 76, minQuality: 38 },
+      { innerSize: 512, fps: 15, maxQuality: 74, minQuality: 40 },
+      { innerSize: 384, fps: 15, maxQuality: 68, minQuality: 36 },
+      { innerSize: 320, fps: 12, maxQuality: 60, minQuality: 34 },
+      { innerSize: 320, fps: 10, maxQuality: 54, minQuality: 32 },
+      { innerSize: 288, fps: 8, maxQuality: 48, minQuality: 30 },
+      { innerSize: 256, fps: 6, maxQuality: 44, minQuality: 28 },
+      { innerSize: 256, fps: 4, maxQuality: 42, minQuality: 26 },
+    ];
+
+    const seenTierKeys = new Set<string>();
+    for (const tier of fallbackTiers) {
+      throwIfAborted(signal);
+      const targetFps = Math.min(tier.fps, Math.max(1, Math.ceil(sourceFps)), maxSafeFps);
+      if (
+        nativePassthroughEffectiveFps !== null &&
+        nativeMinInnerTried !== null &&
+        targetFps >= nativePassthroughEffectiveFps * 0.95 &&
+        tier.innerSize >= nativeMinInnerTried
+      ) {
+        continue;
+      }
+      const tierKey = `${targetFps}@${tier.innerSize}`;
+      if (seenTierKeys.has(tierKey)) continue;
+      seenTierKeys.add(tierKey);
+
+      const extracted = await extractFfmpegVideoFrames(tempInPath, clipSeconds, tier.innerSize, channels, {
+        fps: targetFps,
+        signal,
+      });
+      if (extracted.frameCount <= 0) continue;
+      if (extracted.frameCount === 1) {
+        return encodeSingleFrameSticker(extracted.rawFrames, channels, packName, author, false);
+      }
+
+      const delays = animationFrameDelays(extracted.frameCount, targetFps);
+      const res = await encodeRawFramesToFitBudget(
+        extracted.rawFrames,
+        extracted.frameCount,
+        channels,
+        delays,
+        packName,
+        author,
+        {
+          tryLossless: false,
+          maxQuality: tier.maxQuality,
+          minQuality: tier.minQuality,
+          signal,
+        },
+      );
+      if (res.smallest && (!bestSticker || res.smallest.length < bestSticker.length)) {
+        bestSticker = res.smallest;
+      }
+      if (res.sticker) {
+        return res.sticker;
       }
     }
 

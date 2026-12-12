@@ -7,13 +7,17 @@ import { mkdtempSync, readFileSync, unlinkSync, rmdirSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import {
+  buildGifFramePlan,
   captionSticker,
   createMemeTextSvg,
+  encodeVideoSticker,
   imageToSticker,
   isAnimatedWebpBuffer,
   isGifBuffer,
   MAX_ANIMATED_STICKER_BYTES,
   parseStickerWatermark,
+  ptsTimesToFrameDelays,
+  thinFramePlan,
   videoToSticker,
   watermarkSticker,
   emojiCache,
@@ -379,4 +383,152 @@ test("GIF stickers keep the first 15 seconds with correct frame timing and size"
   assert.ok(sticker.length <= MAX_ANIMATED_STICKER_BYTES);
   const duration = meta.delay!.reduce((sum, delay) => sum + delay, 0);
   assert.ok(Math.abs(duration - 15000) <= 100, String(duration));
+});
+
+test("30fps GIF89a with 15s maxSeconds preserves all original frames and delays instead of throttling to 6fps", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "aiko-gif30-test-"));
+  const gifPath = path.join(dir, "smooth30.gif");
+  try {
+    execFileSync(
+      ffmpegInstaller.path,
+      ["-y", "-f", "lavfi", "-i", "testsrc2=duration=2:size=256x256:rate=30", gifPath],
+      { stdio: "ignore", windowsHide: true },
+    );
+    const gifBuf = readFileSync(gifPath);
+    const inputMeta = await sharp(gifBuf, { animated: true }).metadata();
+    const sticker = await videoToSticker(gifBuf, "Aiko", "Stiker Aiko", 15);
+    const outMeta = await sharp(sticker, { animated: true }).metadata();
+    assert.ok(sticker.length <= MAX_ANIMATED_STICKER_BYTES);
+    assert.equal(isAnimatedWebpBuffer(sticker), true);
+    assert.equal(outMeta.width, 512);
+    assert.equal(outMeta.pageHeight, 512);
+    assert.equal(outMeta.pages, inputMeta.pages);
+    assert.deepEqual(outMeta.delay, inputMeta.delay);
+  } finally {
+    try { unlinkSync(gifPath); } catch {}
+    try { rmdirSync(dir); } catch {}
+  }
+});
+
+test("variable-delay GIF89a preserves exact delays and lossless pixels when within 500 KB", async () => {
+  const expectedDelays = [30, 30, 30, 30, 400, 30, 30, 30, 500, 40];
+  const palette: Array<{ r: number; g: number; b: number }> = expectedDelays.map((_, i) => ({
+    r: (20 + i * 23) % 256,
+    g: (230 - i * 19) % 256,
+    b: (60 + i * 17) % 256,
+  }));
+  const rawFrames: Buffer[] = [];
+  for (const color of palette) {
+    rawFrames.push(
+      await sharp({ create: { width: 128, height: 128, channels: 4, background: { ...color, alpha: 1 } } })
+        .raw()
+        .toBuffer(),
+    );
+  }
+  const gif = await sharp(Buffer.concat(rawFrames), {
+    raw: { width: 128, height: 128 * expectedDelays.length, channels: 4, pageHeight: 128 },
+  })
+    .gif({ delay: expectedDelays, loop: 0 })
+    .toBuffer();
+
+  const sticker = await encodeVideoSticker(gif, "Aiko", "Stiker Aiko", 15);
+  const meta = await sharp(sticker, { animated: true }).metadata();
+  assert.ok(sticker.length <= MAX_ANIMATED_STICKER_BYTES);
+  assert.equal(meta.pages, expectedDelays.length);
+  assert.deepEqual(meta.delay, expectedDelays);
+
+  // Verify lossless pixel preservation against decoded source GIF frames
+  for (const page of [0, 4, 9]) {
+    const src = await sharp(gif, { page, pages: 1 }).ensureAlpha().raw().toBuffer();
+    const out = await sharp(sticker, { page, pages: 1 }).ensureAlpha().raw().toBuffer();
+    const srcCenter = (64 * 128 + 64) * 4;
+    const outCenter = (256 * 512 + 256) * 4;
+    assert.deepEqual(
+      [out[outCenter], out[outCenter + 1], out[outCenter + 2], out[outCenter + 3]],
+      [src[srcCenter], src[srcCenter + 1], src[srcCenter + 2], src[srcCenter + 3]],
+      `frame ${page} center pixel should be lossless`,
+    );
+  }
+});
+
+test("WhatsApp-style 25fps MP4 GIF with 15s maxSeconds preserves native 75 frames and 40ms timing", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "aiko-mp4-25fps-"));
+  const mp4Path = path.join(dir, "tenor25.mp4");
+  try {
+    execFileSync(
+      ffmpegInstaller.path,
+      [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=3:size=480x270:rate=25",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        mp4Path,
+      ],
+      { stdio: "ignore", windowsHide: true },
+    );
+    const mp4Buf = readFileSync(mp4Path);
+    const sticker = await encodeVideoSticker(mp4Buf, "Aiko", "Stiker Aiko", 15);
+    const meta = await sharp(sticker, { animated: true }).metadata();
+    assert.ok(sticker.length <= MAX_ANIMATED_STICKER_BYTES);
+    assert.equal(isAnimatedWebpBuffer(sticker), true);
+    assert.equal(meta.width, 512);
+    assert.equal(meta.pageHeight, 512);
+    assert.equal(meta.pages, 75);
+    const totalMs = meta.delay!.reduce((sum, d) => sum + d, 0);
+    assert.ok(Math.abs(totalMs - 3000) <= 50, String(totalMs));
+    assert.equal(meta.delay![0], 40);
+    const { data } = await sharp(sticker, { page: 0, pages: 1 }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    assert.equal(data[3], 0, "16:9 MP4 letterbox padding must remain transparent");
+  } finally {
+    try { unlinkSync(mp4Path); } catch {}
+    try { rmdirSync(dir); } catch {}
+  }
+});
+
+test("compliant 512x512 animated WebP passes through with zero re-encoding", async () => {
+  const delays = [40, 140, 40];
+  const colors = ["#e03131", "#2f9e44", "#1971c2"];
+  const frames: Buffer[] = [];
+  for (const background of colors) {
+    frames.push(await sharp({ create: { width: 512, height: 512, channels: 4, background } }).raw().toBuffer());
+  }
+  const inputWebp = await sharp(Buffer.concat(frames), {
+    raw: { width: 512, height: 512 * frames.length, channels: 4, pageHeight: 512 },
+  })
+    .webp({ lossless: true, delay: delays, loop: 0 })
+    .toBuffer();
+
+  const sticker = await encodeVideoSticker(inputWebp, "ExactPack", "ExactAuthor", 15);
+  const meta = await sharp(sticker, { animated: true }).metadata();
+  assert.equal(meta.width, 512);
+  assert.equal(meta.pageHeight, 512);
+  assert.equal(meta.pages, 3);
+  assert.deepEqual(meta.delay, delays);
+  assert.ok(sticker.includes(Buffer.from('"sticker-pack-name":"ExactPack"')));
+});
+
+test("frame timing helpers preserve VFR timestamps, 15s trimming, and exact duration under thinning", () => {
+  // Non-zero start_time + VFR spacing
+  const vfrDelays = ptsTimesToFrameDelays([1.2, 1.23, 1.26, 1.66, 1.7], 5, 0.7, 25);
+  assert.deepEqual(vfrDelays, [30, 30, 400, 40, 200]);
+
+  // GIF 15s trim + zero-delay normalization
+  const trimmed = buildGifFramePlan([0, 7500, 9000], 3, 15000, 120);
+  assert.deepEqual(trimmed.indices, [0, 1, 2]);
+  assert.deepEqual(trimmed.delays, [100, 7500, 7400]);
+
+  // Thinning preserves exact total animation duration
+  const indices = Array.from({ length: 10 }, (_, i) => i);
+  const delays = [30, 30, 30, 30, 400, 30, 30, 30, 500, 40];
+  const thinned = thinFramePlan(indices, delays, 4);
+  assert.equal(thinned.indices.length, 4);
+  assert.equal(
+    thinned.delays.reduce((s, d) => s + d, 0),
+    delays.reduce((s, d) => s + d, 0),
+  );
 });

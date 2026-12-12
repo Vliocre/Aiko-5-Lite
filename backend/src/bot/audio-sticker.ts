@@ -957,7 +957,7 @@ export async function encodeVideoAudioSticker(
 
     for (const tier of tiers) {
       throwIfAborted(signal);
-      const targetFps = Math.min(tier.fps, sourceMaxFps, Math.max(1, Math.floor(96 * 1024 * 1024 / (512 * 512 * channels * clipSeconds))));
+      const targetFps = Math.min(tier.fps, sourceMaxFps, Math.max(1, Math.floor(96 * 1024 * 1024 / (512 * 512 * channels * effectiveDurationSec))));
       const tierKey = `${targetFps}@${tier.size}`;
       if (seenTierKeys.has(tierKey)) continue;
       seenTierKeys.add(tierKey);

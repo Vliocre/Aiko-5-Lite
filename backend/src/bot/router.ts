@@ -485,7 +485,7 @@ export function setupRouter(
   makeSticker: (content: proto.IMessage, signal?: AbortSignal) => Promise<Buffer> = async (content, signal) => {
     if (content.imageMessage) {
       const buf = await downloadMedia(content.imageMessage, "image", MAX_MEDIA_BYTES, signal);
-      if (content.imageMessage.mimetype?.toLowerCase() === "image/gif" || isGifBuffer(buf)) {
+      if (content.imageMessage.mimetype?.toLowerCase() === "image/gif" || isGifBuffer(buf) || isAnimatedWebpBuffer(buf)) {
         return videoToSticker(buf, undefined, undefined, 15, signal);
       }
       return imageToSticker(buf);
@@ -498,7 +498,7 @@ export function setupRouter(
     }
     if (content.documentMessage && isStickerDocument(content.documentMessage)) {
       const buf = await downloadMedia(content.documentMessage, "document", MAX_MEDIA_BYTES, signal);
-      if (isGifDocument(content.documentMessage) || isGifBuffer(buf)) {
+      if (isGifDocument(content.documentMessage) || isGifBuffer(buf) || isAnimatedWebpBuffer(buf)) {
         return videoToSticker(buf, undefined, undefined, 15, signal);
       }
       return imageToSticker(buf);
@@ -522,7 +522,7 @@ export function setupRouter(
     }
     if (content.imageMessage) {
       const buf = await downloadMedia(content.imageMessage, "image");
-      if (content.imageMessage.mimetype?.toLowerCase() === "image/gif" || isGifBuffer(buf)) {
+      if (content.imageMessage.mimetype?.toLowerCase() === "image/gif" || isGifBuffer(buf) || isAnimatedWebpBuffer(buf)) {
         return videoToSticker(buf, packName, author, 6);
       }
       return imageToSticker(buf, packName, author);
@@ -535,7 +535,7 @@ export function setupRouter(
     }
     if (content.documentMessage && isStickerDocument(content.documentMessage)) {
       const buf = await downloadMedia(content.documentMessage, "document");
-      if (isGifDocument(content.documentMessage) || isGifBuffer(buf)) {
+      if (isGifDocument(content.documentMessage) || isGifBuffer(buf) || isAnimatedWebpBuffer(buf)) {
         return videoToSticker(buf, packName, author, 6);
       }
       return imageToSticker(buf, packName, author);
