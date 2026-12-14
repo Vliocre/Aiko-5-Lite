@@ -20,7 +20,7 @@ import { isAbortError, throwIfAborted } from "./cancel";
 
 const execFileAsync = promisify(execFile);
 
-export const AUDIO_STICKER_VIDEO_DEFAULT_SECONDS = 30;
+export const AUDIO_STICKER_VIDEO_DEFAULT_SECONDS = 15;
 export const AUDIO_STICKER_VIDEO_MAX_SECONDS = 30;
 export const AUDIO_STICKER_VIDEO_MAX_FPS_DEFAULT_SECONDS = 3;
 export const AUDIO_STICKER_STATIC_MAX_SECONDS = 30;
@@ -28,7 +28,7 @@ export const AUDIO_STICKER_VIDEO_MAX_FPS = 30;
 // WhatsApp Sound Stickers (audioStickerMessage #134) accept up to 1 MiB (1,048,576 B)
 // animated WebP + up to 30s / 1 MB Ogg Opus audio (empirical limit ~1.01 MB; fails >=1.07 MB).
 // Keep safe headroom below 1,000,000 B after EXIF metadata; static stickers stay under 100 KB.
-export const MAX_ANIMATED_AUDIO_STICKER_WEBP_BYTES = 970_000;
+export const MAX_ANIMATED_AUDIO_STICKER_WEBP_BYTES = 980_000;
 export const MAX_STATIC_AUDIO_STICKER_WEBP_BYTES = 95_000;
 const WIRE_PROFILE_SETTING_KEY = "audio_sticker:wire_profile";
 const LAST_NATIVE_DUMP_KEY = "audio_sticker:last_native_dump";
@@ -707,73 +707,88 @@ export async function encodeVideoAudioSticker(
       Math.min(clipOpts?.maxQuality ? AUDIO_STICKER_VIDEO_MAX_FPS : 24, Math.round(meta.fps)),
     );
 
-    // Quality-first smooth ladder within WhatsApp's 1 MiB sound-sticker cap:
-    // keep WebP quality >= 40 on primary rungs to avoid 16x16 VP8 macroblock artifacts on dark/face scenes,
-    // dropping FPS gracefully (15 -> 12 -> 10 -> 9 -> 8) before sacrificing per-frame sharpness.
+    // Smoothness-first 15-24fps ladder within WhatsApp's 1 MiB sound-sticker cap:
+    // keep default 15s video stickers fluid at 15-24fps (anime/clean clips hit 18-24fps full 512px,
+    // dense live-action clips stay smoothly at 15fps with clean bilinear detail scaling and picture preset).
     const rawLadder: AudioStickerLadderStep[] = clipOpts?.maxQuality
       ? [
-          { fps: 30, detail: 512, quality: 75 },
-          { fps: 24, detail: 512, quality: 70 },
-          { fps: 24, detail: 512, quality: 56 },
-          { fps: 20, detail: 512, quality: 58 },
-          { fps: 18, detail: 512, quality: 52 },
-          { fps: 15, detail: 512, quality: 50 },
-          { fps: 12, detail: 448, quality: 44 },
-          { fps: 10, detail: 384, quality: 38 },
+          { fps: 30, detail: 512, quality: 72 },
+          { fps: 24, detail: 512, quality: 68 },
+          { fps: 24, detail: 512, quality: 52 },
+          { fps: 24, detail: 448, quality: 38 },
+          { fps: 20, detail: 512, quality: 50 },
+          { fps: 20, detail: 448, quality: 34 },
+          { fps: 18, detail: 448, quality: 30 },
+          { fps: 15, detail: 448, quality: 30 },
+          { fps: 15, detail: 384, quality: 20 },
+          { fps: 15, detail: 384, quality: 14 },
+          { fps: 15, detail: 320, quality: 14 },
+          { fps: 12, detail: 384, quality: 22 },
+          { fps: 10, detail: 384, quality: 22 },
+          { fps: 8, detail: 320, quality: 20 },
+          { fps: 6, detail: 256, quality: 16 },
         ]
       : effectiveDurationSec <= 6.5
         ? [
             { fps: 24, detail: 512, quality: 72 },
-            { fps: 20, detail: 512, quality: 66 },
-            { fps: 15, detail: 512, quality: 66 },
+            { fps: 24, detail: 512, quality: 56 },
+            { fps: 20, detail: 512, quality: 60 },
+            { fps: 20, detail: 512, quality: 46 },
+            { fps: 18, detail: 512, quality: 48 },
             { fps: 15, detail: 512, quality: 52 },
-            { fps: 12, detail: 512, quality: 54 },
-            { fps: 10, detail: 512, quality: 48 },
-            { fps: 8, detail: 448, quality: 42 },
-            { fps: 6, detail: 384, quality: 36 },
+            { fps: 15, detail: 448, quality: 38 },
+            { fps: 12, detail: 448, quality: 36 },
+            { fps: 10, detail: 384, quality: 30 },
           ]
-        : effectiveDurationSec <= 12.5
+        : effectiveDurationSec <= 10.5
           ? [
-              { fps: 15, detail: 512, quality: 62 },
-              { fps: 15, detail: 512, quality: 48 },
-              { fps: 12, detail: 512, quality: 52 },
-              { fps: 12, detail: 512, quality: 42 },
-              { fps: 10, detail: 512, quality: 48 },
-              { fps: 9, detail: 512, quality: 48 },
-              { fps: 8, detail: 512, quality: 50 },
-              { fps: 8, detail: 448, quality: 40 },
-              { fps: 6, detail: 384, quality: 34 },
-              { fps: 4, detail: 320, quality: 28 },
+              { fps: 24, detail: 512, quality: 62 },
+              { fps: 24, detail: 512, quality: 46 },
+              { fps: 20, detail: 512, quality: 52 },
+              { fps: 20, detail: 448, quality: 38 },
+              { fps: 18, detail: 512, quality: 44 },
+              { fps: 18, detail: 448, quality: 32 },
+              { fps: 15, detail: 512, quality: 46 },
+              { fps: 15, detail: 448, quality: 32 },
+              { fps: 15, detail: 384, quality: 22 },
+              { fps: 12, detail: 448, quality: 32 },
+              { fps: 10, detail: 384, quality: 26 },
+              { fps: 8, detail: 320, quality: 22 },
             ]
-          : effectiveDurationSec <= 20.5
+          : effectiveDurationSec <= 16.5
             ? [
-                { fps: 15, detail: 512, quality: 55 },
-                { fps: 12, detail: 512, quality: 50 },
-                { fps: 10, detail: 512, quality: 48 },
-                { fps: 10, detail: 512, quality: 40 },
-                { fps: 9, detail: 512, quality: 46 },
-                { fps: 8, detail: 512, quality: 56 },
-                { fps: 8, detail: 512, quality: 44 },
-                { fps: 8, detail: 448, quality: 40 },
-                { fps: 7, detail: 448, quality: 42 },
-                { fps: 6, detail: 448, quality: 40 },
-                { fps: 6, detail: 384, quality: 34 },
-                { fps: 5, detail: 320, quality: 30 },
-                { fps: 4, detail: 256, quality: 24 },
+                { fps: 24, detail: 512, quality: 55 },
+                { fps: 24, detail: 448, quality: 38 },
+                { fps: 20, detail: 512, quality: 48 },
+                { fps: 20, detail: 448, quality: 34 },
+                { fps: 18, detail: 512, quality: 44 },
+                { fps: 18, detail: 384, quality: 28 },
+                { fps: 15, detail: 512, quality: 44 },
+                { fps: 15, detail: 512, quality: 28 },
+                { fps: 15, detail: 384, quality: 20 },
+                { fps: 15, detail: 384, quality: 14 },
+                { fps: 15, detail: 320, quality: 14 },
+                { fps: 12, detail: 512, quality: 32 },
+                { fps: 12, detail: 384, quality: 20 },
+                { fps: 10, detail: 448, quality: 28 },
+                { fps: 8, detail: 384, quality: 24 },
+                { fps: 6, detail: 320, quality: 20 },
+                { fps: 4, detail: 256, quality: 16 },
               ]
             : [
-                { fps: 12, detail: 512, quality: 46 },
-                { fps: 10, detail: 512, quality: 44 },
-                { fps: 9, detail: 512, quality: 44 },
-                { fps: 8, detail: 512, quality: 46 },
-                { fps: 8, detail: 448, quality: 40 },
-                { fps: 7, detail: 448, quality: 40 },
-                { fps: 6, detail: 448, quality: 40 },
-                { fps: 6, detail: 384, quality: 36 },
-                { fps: 5, detail: 384, quality: 34 },
-                { fps: 5, detail: 320, quality: 28 },
-                { fps: 4, detail: 256, quality: 22 },
-                { fps: 4, detail: 192, quality: 16 },
+                { fps: 15, detail: 512, quality: 38 },
+                { fps: 15, detail: 384, quality: 22 },
+                { fps: 12, detail: 512, quality: 38 },
+                { fps: 12, detail: 384, quality: 22 },
+                { fps: 10, detail: 512, quality: 36 },
+                { fps: 10, detail: 384, quality: 22 },
+                { fps: 9, detail: 448, quality: 28 },
+                { fps: 8, detail: 448, quality: 28 },
+                { fps: 8, detail: 384, quality: 20 },
+                { fps: 6, detail: 384, quality: 24 },
+                { fps: 5, detail: 320, quality: 20 },
+                { fps: 4, detail: 256, quality: 16 },
+                { fps: 4, detail: 192, quality: 12 },
               ];
 
     const ladder: AudioStickerLadderStep[] = [];
@@ -798,7 +813,7 @@ export async function encodeVideoAudioSticker(
             ...(step.detail < 512
               ? [
                   `scale=${step.detail}:${step.detail}:flags=area`,
-                  "scale=512:512:flags=bicubic",
+                  "scale=512:512:flags=bilinear",
                 ]
               : ["scale=512:512:flags=lanczos"]),
             "format=yuv420p",
@@ -810,7 +825,7 @@ export async function encodeVideoAudioSticker(
             ...(step.detail < 512
               ? [
                   `scale=${step.detail}:${step.detail}:force_original_aspect_ratio=decrease:flags=area`,
-                  "scale=512:512:force_original_aspect_ratio=decrease:flags=bicubic",
+                  "scale=512:512:force_original_aspect_ratio=decrease:flags=bilinear",
                 ]
               : ["scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos"]),
             "format=rgba",

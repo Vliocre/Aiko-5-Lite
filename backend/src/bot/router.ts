@@ -3391,7 +3391,7 @@ export function setupRouter(
                 await sock.sendMessage(
                   chatId,
                   {
-                    text: "Cara bikin stiker audio pakai *.sa*:\n1. Kirim/balas video dengan *.sa* (HD 512x512 hingga 30 detik <1 MB + suaranya; pakai *.sa max* untuk FPS tertinggi 20-30fps ~3 detik, atau potong `.sa 10` / `.sa 5-25`)\n2. Balas pesan VN/audio dengan *.sa* dulu, lalu balas foto atau stiker dengan *.sa*",
+                    text: "Cara bikin stiker audio pakai *.sa*:\n1. Kirim/balas video dengan *.sa* (default 15 detik 15-24fps 512x512 <1 MB + suaranya; pakai *.sa max* untuk 24-30fps ~3 detik, atau atur durasi hingga 30 detik misal `.sa 10`, `.sa 25`, `.sa 5-20`)\n2. Balas pesan VN/audio dengan *.sa* dulu, lalu balas foto atau stiker dengan *.sa*",
                   },
                   replyOptions,
                 );
