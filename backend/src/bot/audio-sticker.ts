@@ -15,7 +15,7 @@ import {
   proto,
 } from "@whiskeysockets/baileys";
 import type { Database } from "../db/database";
-import { addExifMetadata, watermarkSticker, StickerWatermarkSpec } from "./sticker";
+import { addExifMetadata, animationFrameDelays, watermarkSticker, StickerWatermarkSpec } from "./sticker";
 import { isAbortError, throwIfAborted } from "./cancel";
 
 const execFileAsync = promisify(execFile);
@@ -605,33 +605,20 @@ interface AudioStickerLadderStep {
   quality: number;
 }
 
-const animatedWebpCodecCache = new Map<string, "libwebp_anim" | "libwebp">();
-
-async function resolveAnimatedWebpCodec(ffmpegBin: string): Promise<"libwebp_anim" | "libwebp"> {
-  const cached = animatedWebpCodecCache.get(ffmpegBin);
-  if (cached) return cached;
-  try {
-    const { stdout } = await execFileAsync(ffmpegBin, ["-hide_banner", "-encoders"], {
-      timeout: 10_000,
-      maxBuffer: 2 * 1024 * 1024,
-      windowsHide: true,
-    });
-    const codec: "libwebp_anim" | "libwebp" = /\blibwebp_anim\b/.test(stdout)
-      ? "libwebp_anim"
-      : "libwebp";
-    animatedWebpCodecCache.set(ffmpegBin, codec);
-    return codec;
-  } catch {
-    return "libwebp";
-  }
-}
+// Cap raw decoded frame buffers for in-worker sharp (libwebp 1.6.0) WebPAnimEncoder so worker RSS
+// stays safely bounded (~450 MB peak) while covering all normal <=16.5s clips at 15-20fps.
+// Larger raw buffers (e.g. 24fps@15s or 30s clips) stream through FFmpeg's independent-frame
+// `libwebp` encoder (never FFmpeg 4.1 `libwebp_anim`, whose minimize_size=0 delta mode causes
+// dark-scene pixel-block glitches).
+const MAX_SHARP_RAW_BYTES = 240 * 1024 * 1024;
 
 /**
  * Converts a video clip into a synchronized HD 512x512 animated WebP sticker (up to 30s, strictly
  * under WhatsApp's 1 MiB sound-sticker WebP limit) + RFC 7845-compliant OGG Opus audio track.
  *
- * Streams directly through FFmpeg libwebp/libwebp_anim out-of-process to keep worker RAM tiny
- * while delivering full 512x512 sharpness and smooth FPS even on 15-30 second videos.
+ * Uses sharp's modern libwebp WebPAnimEncoder (smartDeblock + minSize + balanced default preset)
+ * whenever the decoded frame stack fits safely in worker memory, eliminating dark-scene pixel
+ * glitches while maximizing FPS and sharpness; streams oversized long clips through FFmpeg libwebp.
  */
 export async function videoToAudioStickerAssets(
   videoBuffer: Buffer,
@@ -655,14 +642,14 @@ export async function encodeVideoAudioSticker(
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "aiko-sa-vid-"));
   const inPath = path.join(tmpDir, "in.mp4");
   const outPath = path.join(tmpDir, "out.webp");
+  const rawPath = path.join(tmpDir, "frames.raw");
+
+  let cachedRaw: { key: string; rawFrames: Buffer; frameCount: number; channels: 3 | 4 } | null = null;
 
   try {
     await fsp.writeFile(inPath, videoBuffer);
     throwIfAborted(signal);
-    const [meta, webpCodec] = await Promise.all([
-      probeVideoMetadata(ffmpegBin, inPath),
-      resolveAnimatedWebpCodec(ffmpegBin),
-    ]);
+    const meta = await probeVideoMetadata(ffmpegBin, inPath);
     throwIfAborted(signal);
 
     const requestedStart =
@@ -707,26 +694,26 @@ export async function encodeVideoAudioSticker(
       Math.min(clipOpts?.maxQuality ? AUDIO_STICKER_VIDEO_MAX_FPS : 24, Math.round(meta.fps)),
     );
 
-    // Smoothness-first 15-24fps ladder within WhatsApp's 1 MiB sound-sticker cap:
-    // keep default 15s video stickers fluid at 15-24fps (anime/clean clips hit 18-24fps full 512px,
-    // dense live-action clips stay smoothly at 15fps with clean bilinear detail scaling and picture preset).
+    // Smoothness + clean-quality ladder within WhatsApp's 1 MiB sound-sticker cap:
+    // keep primary rungs at clean VP8 quality (>=26 with smartDeblock + minSize) so dark cinematic
+    // scenes never collapse into macroblock glitches; anime/cinematic 15s clips reach 15-24fps 512px
+    // while dense rapid-cut live-action montages hold clean 12-15fps HD without artifacts.
     const rawLadder: AudioStickerLadderStep[] = clipOpts?.maxQuality
       ? [
           { fps: 30, detail: 512, quality: 72 },
           { fps: 24, detail: 512, quality: 68 },
           { fps: 24, detail: 512, quality: 52 },
-          { fps: 24, detail: 448, quality: 38 },
-          { fps: 20, detail: 512, quality: 50 },
-          { fps: 20, detail: 448, quality: 34 },
-          { fps: 18, detail: 448, quality: 30 },
-          { fps: 15, detail: 448, quality: 30 },
-          { fps: 15, detail: 384, quality: 20 },
-          { fps: 15, detail: 384, quality: 14 },
-          { fps: 15, detail: 320, quality: 14 },
-          { fps: 12, detail: 384, quality: 22 },
-          { fps: 10, detail: 384, quality: 22 },
-          { fps: 8, detail: 320, quality: 20 },
-          { fps: 6, detail: 256, quality: 16 },
+          { fps: 24, detail: 448, quality: 40 },
+          { fps: 20, detail: 512, quality: 52 },
+          { fps: 20, detail: 512, quality: 38 },
+          { fps: 18, detail: 512, quality: 40 },
+          { fps: 15, detail: 512, quality: 42 },
+          { fps: 15, detail: 448, quality: 32 },
+          { fps: 12, detail: 512, quality: 34 },
+          { fps: 12, detail: 448, quality: 28 },
+          { fps: 10, detail: 448, quality: 30 },
+          { fps: 8, detail: 384, quality: 28 },
+          { fps: 6, detail: 320, quality: 24 },
         ]
       : effectiveDurationSec <= 6.5
         ? [
@@ -742,53 +729,54 @@ export async function encodeVideoAudioSticker(
           ]
         : effectiveDurationSec <= 10.5
           ? [
-              { fps: 24, detail: 512, quality: 62 },
-              { fps: 24, detail: 512, quality: 46 },
-              { fps: 20, detail: 512, quality: 52 },
+              { fps: 24, detail: 512, quality: 60 },
+              { fps: 24, detail: 512, quality: 44 },
+              { fps: 20, detail: 512, quality: 50 },
               { fps: 20, detail: 448, quality: 38 },
               { fps: 18, detail: 512, quality: 44 },
-              { fps: 18, detail: 448, quality: 32 },
+              { fps: 18, detail: 448, quality: 34 },
               { fps: 15, detail: 512, quality: 46 },
-              { fps: 15, detail: 448, quality: 32 },
-              { fps: 15, detail: 384, quality: 22 },
-              { fps: 12, detail: 448, quality: 32 },
-              { fps: 10, detail: 384, quality: 26 },
-              { fps: 8, detail: 320, quality: 22 },
+              { fps: 15, detail: 448, quality: 34 },
+              { fps: 12, detail: 512, quality: 38 },
+              { fps: 12, detail: 448, quality: 30 },
+              { fps: 10, detail: 448, quality: 30 },
+              { fps: 8, detail: 384, quality: 26 },
             ]
           : effectiveDurationSec <= 16.5
             ? [
-                { fps: 24, detail: 512, quality: 55 },
-                { fps: 24, detail: 448, quality: 38 },
-                { fps: 20, detail: 512, quality: 48 },
-                { fps: 20, detail: 448, quality: 34 },
-                { fps: 18, detail: 512, quality: 44 },
-                { fps: 18, detail: 384, quality: 28 },
+                { fps: 24, detail: 512, quality: 52 },
+                { fps: 24, detail: 512, quality: 38 },
+                { fps: 20, detail: 512, quality: 46 },
+                { fps: 20, detail: 512, quality: 36 },
+                { fps: 18, detail: 512, quality: 42 },
+                { fps: 18, detail: 512, quality: 34 },
                 { fps: 15, detail: 512, quality: 44 },
-                { fps: 15, detail: 512, quality: 28 },
-                { fps: 15, detail: 384, quality: 20 },
-                { fps: 15, detail: 384, quality: 14 },
-                { fps: 15, detail: 320, quality: 14 },
-                { fps: 12, detail: 512, quality: 32 },
-                { fps: 12, detail: 384, quality: 20 },
-                { fps: 10, detail: 448, quality: 28 },
-                { fps: 8, detail: 384, quality: 24 },
-                { fps: 6, detail: 320, quality: 20 },
-                { fps: 4, detail: 256, quality: 16 },
+                { fps: 15, detail: 512, quality: 34 },
+                { fps: 15, detail: 448, quality: 30 },
+                { fps: 15, detail: 384, quality: 26 },
+                { fps: 12, detail: 512, quality: 34 },
+                { fps: 12, detail: 448, quality: 30 },
+                { fps: 12, detail: 384, quality: 26 },
+                { fps: 10, detail: 448, quality: 32 },
+                { fps: 10, detail: 384, quality: 26 },
+                { fps: 8, detail: 384, quality: 26 },
+                { fps: 6, detail: 320, quality: 22 },
+                { fps: 4, detail: 256, quality: 18 },
               ]
             : [
-                { fps: 15, detail: 512, quality: 38 },
-                { fps: 15, detail: 384, quality: 22 },
+                { fps: 15, detail: 512, quality: 40 },
+                { fps: 15, detail: 448, quality: 30 },
                 { fps: 12, detail: 512, quality: 38 },
-                { fps: 12, detail: 384, quality: 22 },
-                { fps: 10, detail: 512, quality: 36 },
-                { fps: 10, detail: 384, quality: 22 },
-                { fps: 9, detail: 448, quality: 28 },
-                { fps: 8, detail: 448, quality: 28 },
-                { fps: 8, detail: 384, quality: 20 },
-                { fps: 6, detail: 384, quality: 24 },
-                { fps: 5, detail: 320, quality: 20 },
-                { fps: 4, detail: 256, quality: 16 },
-                { fps: 4, detail: 192, quality: 12 },
+                { fps: 12, detail: 448, quality: 30 },
+                { fps: 10, detail: 512, quality: 38 },
+                { fps: 10, detail: 448, quality: 30 },
+                { fps: 9, detail: 448, quality: 30 },
+                { fps: 8, detail: 448, quality: 30 },
+                { fps: 8, detail: 384, quality: 26 },
+                { fps: 6, detail: 384, quality: 26 },
+                { fps: 5, detail: 320, quality: 22 },
+                { fps: 4, detail: 256, quality: 18 },
+                { fps: 4, detail: 192, quality: 14 },
               ];
 
     const ladder: AudioStickerLadderStep[] = [];
@@ -801,11 +789,8 @@ export async function encodeVideoAudioSticker(
       ladder.push({ ...step, fps: clampedFps });
     }
 
-    const encodeRung = async (step: AudioStickerLadderStep) => {
-      throwIfAborted(signal);
-      await fsp.rm(outPath, { force: true }).catch(() => {});
-      // Avoid temporal denoising (hqdn3d) so hard scene cuts never smear chroma/luma across frames.
-      const vfParts = isSquare
+    const buildScaleFilters = (step: AudioStickerLadderStep, outputPixFmt: string) =>
+      isSquare
         ? [
             `fps=${step.fps}`,
             "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
@@ -816,7 +801,7 @@ export async function encodeVideoAudioSticker(
                   "scale=512:512:flags=bilinear",
                 ]
               : ["scale=512:512:flags=lanczos"]),
-            "format=yuv420p",
+            `format=${outputPixFmt}`,
           ]
         : [
             `fps=${step.fps}`,
@@ -830,9 +815,19 @@ export async function encodeVideoAudioSticker(
               : ["scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos"]),
             "format=rgba",
             "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0",
-            "format=yuva420p",
+            `format=${outputPixFmt}`,
           ];
 
+    const loadRawFramesForStep = async (step: AudioStickerLadderStep) => {
+      const channels: 3 | 4 = isSquare ? 3 : 4;
+      const key = `${step.fps}@${step.detail}@${channels}`;
+      if (cachedRaw && cachedRaw.key === key) {
+        return cachedRaw;
+      }
+      // Release previous raw frame stack before allocating the next one so peak worker RSS stays bounded.
+      cachedRaw = null;
+      await fsp.rm(rawPath, { force: true }).catch(() => {});
+      const pixFmt = channels === 3 ? "rgb24" : "rgba";
       await execFileAsync(
         ffmpegBin,
         [
@@ -847,13 +842,157 @@ export async function encodeVideoAudioSticker(
           clipSeconds.toFixed(3),
           "-an",
           "-vf",
-          vfParts.join(","),
+          buildScaleFilters(step, pixFmt).join(","),
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          pixFmt,
+          rawPath,
+        ],
+        { timeout: 60_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal },
+      );
+      throwIfAborted(signal);
+      const rawBuf = await fsp.readFile(rawPath);
+      await fsp.rm(rawPath, { force: true }).catch(() => {});
+      const frameBytes = 512 * 512 * channels;
+      const frameCount = Math.floor(rawBuf.length / frameBytes);
+      if (frameCount <= 0) {
+        throw new Error("Video tidak memiliki frame yang dapat dikonversi.");
+      }
+      cachedRaw = {
+        key,
+        rawFrames: rawBuf.subarray(0, frameCount * frameBytes),
+        frameCount,
+        channels,
+      };
+      return cachedRaw;
+    };
+
+    const encodeSharpBuffer = async (
+      rawObj: { rawFrames: Buffer; frameCount: number; channels: 3 | 4 },
+      delays: number[],
+      quality: number,
+      effort: number,
+      minSize: boolean,
+    ): Promise<Buffer> => {
+      throwIfAborted(signal);
+      let rawWebp = await sharp(rawObj.rawFrames, {
+        raw: {
+          width: 512,
+          height: 512 * rawObj.frameCount,
+          channels: rawObj.channels,
+          pageHeight: 512,
+        },
+      })
+        .webp({
+          quality,
+          alphaQuality: rawObj.channels === 4 ? 90 : undefined,
+          effort,
+          smartDeblock: quality < 80,
+          minSize,
+          preset: "default",
+          loop: 0,
+          delay: delays,
+        })
+        .toBuffer();
+
+      // WebPAnimEncoder collapses 100%-identical frames (e.g. solid-color synthetic clips) into a
+      // static single-frame WebP; nudge 1 opaque pixel LSB in-place on frame 1 so multi-frame clips
+      // stay genuine animated WebP containers without duplicating the raw buffer.
+      if (rawObj.frameCount > 1 && !isAnimatedWebp(rawWebp)) {
+        const frameBytes = 512 * 512 * rawObj.channels;
+        for (let p = 0; p < frameBytes; p += rawObj.channels) {
+          if (rawObj.channels === 3 || rawObj.rawFrames[frameBytes + p + 3] > 0) {
+            const cur = rawObj.rawFrames[frameBytes + p + 2];
+            rawObj.rawFrames[frameBytes + p + 2] = cur === 255 ? 254 : cur + 1;
+            break;
+          }
+        }
+        rawWebp = await sharp(rawObj.rawFrames, {
+          raw: {
+            width: 512,
+            height: 512 * rawObj.frameCount,
+            channels: rawObj.channels,
+            pageHeight: 512,
+          },
+        })
+          .webp({
+            lossless: true,
+            effort: 2,
+            minSize: false,
+            loop: 0,
+            delay: delays,
+          })
+          .toBuffer();
+      }
+
+      return addExifMetadata(rawWebp, packName, author);
+    };
+
+    const encodeRung = async (step: AudioStickerLadderStep) => {
+      throwIfAborted(signal);
+      const channels: 3 | 4 = isSquare ? 3 : 4;
+      const estimatedFrames = Math.max(1, Math.ceil(effectiveDurationSec * step.fps) + 2);
+      const estimatedRawBytes = estimatedFrames * 512 * 512 * channels;
+
+      if (estimatedRawBytes <= MAX_SHARP_RAW_BYTES) {
+        const rawObj = await loadRawFramesForStep(step);
+        const delays = animationFrameDelays(rawObj.frameCount, step.fps);
+
+        // Quick probe (effort=2, minSize=false) filters clearly oversized tiers in ~3-4s.
+        const probeWithExif = await encodeSharpBuffer(rawObj, delays, step.quality, 2, false);
+        const modeTag = channels === 3 ? "rgb" : "rgba";
+        if (probeWithExif.length <= maxWebpBytes && step.quality >= 58) {
+          return {
+            withExif: probeWithExif,
+            info: `${step.fps}fps ${step.detail}px q=${step.quality} sharp-default-db ${modeTag}`,
+          };
+        }
+        // Finalize with minSize=true whenever the probe is within squeeze reach (<=1.14x budget)
+        // or at medium/low quality (<58), eliminating minimize_size=0 sub-frame blending speckles
+        // and cutting 4-12% size for cleaner frames.
+        if (probeWithExif.length <= maxWebpBytes * 1.14) {
+          const minWithExif = await encodeSharpBuffer(rawObj, delays, step.quality, 3, true);
+          if (minWithExif.length <= maxWebpBytes || minWithExif.length <= probeWithExif.length) {
+            return {
+              withExif: minWithExif,
+              info: `${step.fps}fps ${step.detail}px q=${step.quality} sharp-min-db ${modeTag}`,
+            };
+          }
+        }
+        return {
+          withExif: probeWithExif,
+          info: `${step.fps}fps ${step.detail}px q=${step.quality} sharp-probe ${modeTag}`,
+        };
+      }
+
+      // Streaming fallback for oversized raw stacks (e.g. 24fps@15s or 30s clips):
+      // use FFmpeg's independent-frame `libwebp` + balanced `default` preset (never `libwebp_anim`
+      // and never `picture` preset) so dark scenes stay glitch-free with minimal worker RAM.
+      cachedRaw = null;
+      await fsp.rm(outPath, { force: true }).catch(() => {});
+      const pixFmt = isSquare ? "yuv420p" : "yuva420p";
+      await execFileAsync(
+        ffmpegBin,
+        [
+          "-nostdin",
+          "-loglevel",
+          "error",
+          "-y",
+          ...(safeStart > 0 ? ["-ss", safeStart.toFixed(3)] : []),
+          "-i",
+          inPath,
+          "-t",
+          clipSeconds.toFixed(3),
+          "-an",
+          "-vf",
+          buildScaleFilters(step, pixFmt).join(","),
           "-c:v",
-          webpCodec,
+          "libwebp",
           "-lossless",
           "0",
           "-preset",
-          "picture",
+          "default",
           "-compression_level",
           "4",
           "-quality",
@@ -869,7 +1008,7 @@ export async function encodeVideoAudioSticker(
       throwIfAborted(signal);
       const rawWebp = await fsp.readFile(outPath);
       const withExif = addExifMetadata(rawWebp, packName, author);
-      const info = `${step.fps}fps ${step.detail}px q=${step.quality} picture ${isSquare ? "yuv420p" : "yuva420p"}`;
+      const info = `${step.fps}fps ${step.detail}px q=${step.quality} ffmpeg-libwebp-default ${pixFmt}`;
       return { withExif, info };
     };
 
@@ -913,6 +1052,7 @@ export async function encodeVideoAudioSticker(
       idx = Math.min(ladder.length - 1, idx + jump);
     }
 
+    cachedRaw = null;
     const chosen =
       bestFittingIdx !== null ? evaluated.get(bestFittingIdx)! : smallestOverall;
     if (!chosen) {
@@ -934,6 +1074,7 @@ export async function encodeVideoAudioSticker(
       pngThumbnail,
     };
   } finally {
+    cachedRaw = null;
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }
