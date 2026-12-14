@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { lookupWeb, parseSearch, searchQuery, sourceReply } from "../src/ai/web-search";
+import {
+  extractStudySearchQuery,
+  lookupWeb,
+  parseSearch,
+  searchQuery,
+  searchStudyWeb,
+  sourceReply,
+} from "../src/ai/web-search";
 
 test("search intent recognizes Indonesian requests and current facts, leaving casual chat alone", () => {
   assert.equal(searchQuery("cari mod minecraft bagus"), "mod minecraft bagus");
@@ -61,4 +68,115 @@ test("search falls back after blocked provider, failures stay honest, and model 
   let requested = false;
   assert.equal(await lookupWeb("hai", (async () => {requested = true;}) as unknown as typeof fetch), undefined);
   assert.equal(requested, false);
+});
+
+test("extractStudySearchQuery cleans homework stems and skips trivial acks or pure math", () => {
+  assert.equal(
+    extractStudySearchQuery("1. Proses perubahan wujud benda dari padat menjadi gas disebut...\nA. Mencair\nB. Menyublim\nC. Mengembun"),
+    "Proses perubahan wujud benda dari padat menjadi gas disebut...",
+  );
+  assert.equal(
+    extractStudySearchQuery("Aiko tolong jawab soal: Siapa penemu hukum gravitasi universal?"),
+    "Siapa penemu hukum gravitasi universal?",
+  );
+  assert.equal(extractStudySearchQuery("makasih"), "");
+  assert.equal(extractStudySearchQuery("2 + 2 * 5 ="), "");
+});
+
+test("searchStudyWeb uses Serper Google API when configured and falls back cleanly to DDG, Bing, and Wikipedia", async () => {
+  const prevSerper = process.env.SERPER_API_KEY;
+  const prevGoogleKey = process.env.GOOGLE_SEARCH_API_KEY;
+  const prevGoogleCx = process.env.GOOGLE_SEARCH_CX;
+  const prevEnabled = process.env.WEB_SEARCH_ENABLED;
+
+  try {
+    // 1. Direct Google via Serper API
+    process.env.SERPER_API_KEY = "test-serper-key";
+    delete process.env.GOOGLE_SEARCH_API_KEY;
+    delete process.env.GOOGLE_SEARCH_CX;
+    delete process.env.WEB_SEARCH_ENABLED;
+
+    const serperUrls: string[] = [];
+    const serperRes = await searchStudyWeb("Siapa proklamator kemerdekaan Indonesia?", (async (url, init) => {
+      serperUrls.push(String(url));
+      if (String(url).includes("google.serper.dev")) {
+        assert.equal((init?.headers as Record<string, string>)["X-API-KEY"], "test-serper-key");
+        return Response.json({
+          answerBox: {
+            title: "Proklamator Kemerdekaan Indonesia",
+            answer: "Ir. Soekarno dan Drs. Mohammad Hatta",
+            link: "https://id.wikipedia.org/wiki/Proklamasi_Kemerdekaan_Indonesia",
+          },
+          organic: [
+            {
+              title: "Sejarah Proklamasi",
+              link: "https://kemdikbud.go.id/proklamasi",
+              snippet: "Dibacakan pada 17 Agustus 1945 oleh Soekarno-Hatta.",
+            },
+            {
+              title: "Ringkasan Proklamasi",
+              link: "https://edukasi.example.com/proklamasi",
+              snippet: "Teks proklamasi ditandatangani Soekarno dan Hatta atas nama bangsa Indonesia.",
+            },
+          ],
+        });
+      }
+      throw new Error("Unexpected fallback call: " + String(url));
+    }) as typeof fetch);
+    assert.equal(serperRes.status, "ok");
+    assert.ok(serperUrls[0].includes("google.serper.dev"));
+    assert.equal(serperRes.sources.length, 3);
+    assert.match(serperRes.sources[0].snippet, /Soekarno/);
+
+    // 2. Zero-config fallback: DDG blocked -> Bing RSS + Wikipedia API
+    delete process.env.SERPER_API_KEY;
+    const calledHosts: string[] = [];
+    const fallbackRes = await searchStudyWeb("Hukum Newton kedua adalah", (async (url) => {
+      const parsed = new URL(String(url));
+      calledHosts.push(parsed.hostname);
+      if (parsed.hostname.includes("duckduckgo")) {
+        throw new Error("DDG blocked");
+      }
+      if (parsed.hostname.includes("bing.com")) {
+        return new Response(
+          `<rss><channel><item><title>Hukum Newton</title><link>https://fisika.example.com/newton</link><description>F = m x a</description></item></channel></rss>`,
+        );
+      }
+      if (parsed.hostname === "id.wikipedia.org") {
+        return Response.json({
+          query: {
+            search: [
+              { title: "Hukum gerak Newton", snippet: "Percepatan sebanding dengan <span>gaya</span> netto." },
+            ],
+          },
+        });
+      }
+      throw new Error("Unexpected host: " + parsed.hostname);
+    }) as typeof fetch);
+    assert.equal(fallbackRes.status, "ok");
+    assert.ok(calledHosts.includes("html.duckduckgo.com"));
+    assert.ok(calledHosts.includes("www.bing.com"));
+    assert.ok(calledHosts.includes("id.wikipedia.org"));
+    assert.equal(fallbackRes.sources.length, 2);
+    assert.match(fallbackRes.sources[1].snippet, /Percepatan sebanding dengan gaya netto/);
+
+    // 3. Respect WEB_SEARCH_ENABLED=false
+    process.env.WEB_SEARCH_ENABLED = "false";
+    let fetched = false;
+    const disabledRes = await searchStudyWeb("Apa itu fotosintesis?", (async () => {
+      fetched = true;
+      return new Response("");
+    }) as typeof fetch);
+    assert.equal(disabledRes.status, "empty");
+    assert.equal(fetched, false);
+  } finally {
+    if (prevSerper === undefined) delete process.env.SERPER_API_KEY;
+    else process.env.SERPER_API_KEY = prevSerper;
+    if (prevGoogleKey === undefined) delete process.env.GOOGLE_SEARCH_API_KEY;
+    else process.env.GOOGLE_SEARCH_API_KEY = prevGoogleKey;
+    if (prevGoogleCx === undefined) delete process.env.GOOGLE_SEARCH_CX;
+    else process.env.GOOGLE_SEARCH_CX = prevGoogleCx;
+    if (prevEnabled === undefined) delete process.env.WEB_SEARCH_ENABLED;
+    else process.env.WEB_SEARCH_ENABLED = prevEnabled;
+  }
 });

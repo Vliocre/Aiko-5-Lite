@@ -79,7 +79,24 @@ export function whatsappTextRuntime() {
   return { client: getOpenAIClient(), model: "deepseek-chat" };
 }
 
-function getOpenAIClient(visual = false): OpenAI {
+export function whatsappReasonerRuntime() {
+  return {
+    client: getOpenAIClient(false, 120_000),
+    model: process.env.DEEPSEEK_REASONER_MODEL?.trim() || "deepseek-reasoner",
+  };
+}
+
+export function whatsappVisionRuntime() {
+  const config = visionConfiguration();
+  if (!config) return undefined;
+  return {
+    client: getOpenAIClient(true, 60_000),
+    model: config.model,
+    deepseek: config.deepseek,
+  };
+}
+
+function getOpenAIClient(visual = false, timeoutMs = 45000): OpenAI {
   if (visual) {
     const config = visionConfiguration();
     if (!config)
@@ -89,7 +106,7 @@ function getOpenAIClient(visual = false): OpenAI {
     return new OpenAI({
       apiKey: config.apiKey,
       baseURL: config.baseURL,
-      timeout: 45000,
+      timeout: timeoutMs,
       maxRetries: 0,
     });
   }
@@ -99,7 +116,7 @@ function getOpenAIClient(visual = false): OpenAI {
   return new OpenAI({
     apiKey,
     baseURL: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com",
-    timeout: 45000,
+    timeout: timeoutMs,
     maxRetries: 0,
   });
 }

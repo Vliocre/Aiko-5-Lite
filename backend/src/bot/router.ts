@@ -46,6 +46,17 @@ import { botAddresses, contactAddresses } from "./identity";
 import { isOwner, ownerJid, ownerLid, isOwnerOnlyMode, isAllowedChatSender, senderPhone } from "./owner";
 import { resolve } from "node:path";
 import { privateRoleplay } from "./roleplay";
+import {
+  activateStudyMode,
+  deactivateStudyMode,
+  defaultStudyModeSolver,
+  formatStudyModeGuide,
+  isStudyModeActive,
+  parseModeCommand,
+  resetStudyMode,
+  studyModeKey,
+  StudyQuestionSolver,
+} from "./study-mode";
 import { updateHistory, aikoAbout, aikoAllCommands, aikoMenu, aikoMenuTopic, maxWarnings, updateScheduleTime, formatRuntime } from "./group-commands";
 import { groupControls } from "./group-schedule";
 import {
@@ -550,6 +561,7 @@ export function setupRouter(
     sendAudioSticker(sock, jid, payload, { quoted: options?.quoted, db }),
   downloadMediaBuffer: typeof downloadMedia = downloadMedia,
   mediaServices: Partial<MediaCommandServices> = {},
+  solveStudy: StudyQuestionSolver = defaultStudyModeSolver,
 ): void {
   const media = { ...defaultMediaServices, download: downloadMediaBuffer, ...mediaServices };
   const stickerRequests = new Set<string>();
@@ -881,7 +893,12 @@ export function setupRouter(
           ? msg.documentMessage
           : undefined;
         // Album descriptors were cached before routing, so .s can still use silent uploads.
-        if (!messageText && (directImage || directVideo)) continue;
+        const allowSilentStudyImage =
+          !isGroup &&
+          Boolean(directImage) &&
+          !m.message?.messageContextInfo?.messageAssociation &&
+          isStudyModeActive(db, chatId);
+        if (!messageText && (directImage || directVideo) && !allowSilentStudyImage) continue;
         const quotedImage = quoted?.imageMessage;
         const quotedVideo = quoted?.videoMessage;
         const quotedStickerDoc = isStickerDocument(quoted?.documentMessage)
@@ -1000,7 +1017,12 @@ export function setupRouter(
           allowedInChat = isAllowedChatSender(verifiedSender);
           if (!isGroup && messageText && (allowedInChat || !isOwnerOnlyMode(db)) &&
               await handleRoleplay(verifiedSender, messageText, globalFeatures.aiChat && globalFeatures.privateChat,
-                async text => { await sock.sendMessage(chatId, { text }); })) continue;
+                async text => { await sock.sendMessage(chatId, { text }); })) {
+            if (/^[./]rp\s+(?!off\b)/i.test(messageText.trim())) {
+              deactivateStudyMode(db, chatId);
+            }
+            continue;
+          }
           if (isGroup && typeof sock.groupMetadata === "function") {
             senderIsGroupAdmin = (await checkAdminStatus(sock, chatId, senderId)).isSenderAdmin;
           }
@@ -1056,7 +1078,10 @@ export function setupRouter(
 
             const sleepCheckTime = type === "append" ? Date.now() : msgTime;
             const isFinanceNote = Boolean(messageText && detectExpenseIntent(messageText));
-            if (!isGroup && isOwner(verifiedSender) && !isFinanceNote && isAikoSleeping(db, sleepCheckTime)) {
+            const isModeInteraction =
+              /^[./]mode\b/i.test(messageText.trim()) ||
+              isStudyModeActive(db, studyModeKey(chatId, verifiedSender, false));
+            if (!isGroup && isOwner(verifiedSender) && !isFinanceNote && !isModeInteraction && isAikoSleeping(db, sleepCheckTime)) {
               const isWakeCmd = /^\.(?:bangun|wake)\b/i.test(messageText);
               if (isWakeCmd) {
                 wakeUpAiko(db, sleepCheckTime);
@@ -1241,7 +1266,8 @@ export function setupRouter(
           quotaActiveInGroup &&
           ((isCommand &&
             (MEMBER_QUOTA_MEDIA_COMMANDS.has(commandNamePreview) ||
-              commandNamePreview === "vn")) ||
+              commandNamePreview === "vn" ||
+              commandNamePreview === "mode")) ||
             (!isCommand && addressedToBot));
         const ownerOnly = isOwnerOnlyMode(db);
         if (
@@ -5121,6 +5147,205 @@ export function setupRouter(
             }
 
             // --- MENU & HELP COMMAND ---
+            case "mode": {
+              const scopeKey = studyModeKey(chatId, verifiedSender, isGroup);
+              const parsedMode = parseModeCommand(args);
+              const aiAvailableHere =
+                globalFeatures.aiChat &&
+                (!isGroup
+                  ? globalFeatures.privateChat
+                  : (groupSettings ? groupSettings.aiChatEnabled : true));
+
+              if (parsedMode.action === "status") {
+                await sock.sendMessage(
+                  chatId,
+                  { text: formatStudyModeGuide(isStudyModeActive(db, scopeKey)) },
+                  replyOptions,
+                );
+                continue;
+              }
+              if (parsedMode.action === "deactivate") {
+                const wasActive = deactivateStudyMode(db, scopeKey);
+                await sock.sendMessage(
+                  chatId,
+                  {
+                    text: wasActive
+                      ? "✅ *Mode Tugas dinonaktifkan.* Aiko kembali ke mode obrolan normal ya~ 🌸"
+                      : "Aiko sudah berada di *Mode Normal* kok.",
+                  },
+                  replyOptions,
+                );
+                continue;
+              }
+              if (parsedMode.action === "reset") {
+                if (!isStudyModeActive(db, scopeKey)) {
+                  await sock.sendMessage(
+                    chatId,
+                    { text: "Mode Tugas belum aktif. Kirim `.mode tugas` dulu untuk mengaktifkannya ya." },
+                    replyOptions,
+                  );
+                  continue;
+                }
+                resetStudyMode(db, scopeKey);
+                await sock.sendMessage(
+                  chatId,
+                  { text: "🔄 Konteks soal di *Mode Tugas* sudah dibersihkan. Silakan kirim soal barunya ya!" },
+                  replyOptions,
+                );
+                continue;
+              }
+              if (parsedMode.action === "unknown") {
+                await sock.sendMessage(
+                  chatId,
+                  {
+                    text: `Mode \`${parsedMode.raw}\` belum dikenali.\n\n${formatStudyModeGuide(isStudyModeActive(db, scopeKey))}`,
+                  },
+                  replyOptions,
+                );
+                continue;
+              }
+
+              // parsedMode.action === "activate"
+              if (!aiAvailableHere) {
+                await sock.sendMessage(
+                  chatId,
+                  {
+                    text: isGroup
+                      ? "Chat AI di grup ini sedang nonaktif. Minta admin mengaktifkan dengan `.aichat on` dulu ya."
+                      : "Fitur chat AI pribadi sedang dinonaktifkan.",
+                  },
+                  replyOptions,
+                );
+                continue;
+              }
+
+              if (!isGroup) {
+                db.deleteSetting("wa-roleplay:" + verifiedSender);
+              }
+              activateStudyMode(db, scopeKey);
+
+              const inlineVisualMedia =
+                visualMedia && visualKind !== "sticker" ? visualMedia : undefined;
+              if (!parsedMode.inlineQuestion && !inlineVisualMedia) {
+                await sock.sendMessage(
+                  chatId,
+                  {
+                    text: [
+                      "🎓 *Mode Tugas AKTIF!*",
+                      "Aiko sekarang memakai *penalaran mendalam* dan *pencarian web/Google otomatis* untuk menjawab soal secara akurat dan terverifikasi.",
+                      "",
+                      "• Kirim soal teks atau foto soal langsung di sini" +
+                        (isGroup ? " (mention atau balas pesan Aiko di grup)." : "."),
+                      "• Kirim `.mode tugas reset` untuk memulai topik soal baru.",
+                      "• Kirim `.mode normal` atau `.mode off` untuk kembali ke obrolan biasa.",
+                    ].join("\n"),
+                  },
+                  replyOptions,
+                );
+                continue;
+              }
+
+              // Activate + immediately solve inline question / attached photo
+              const qDecision = await consumeGroupQuotaOrDeny("ai");
+              if (qDecision === false) continue;
+              let keepAlive: NodeJS.Timeout | undefined;
+              try {
+                let visual: VisualInput | undefined;
+                if (inlineVisualMedia) {
+                  if (
+                    !globalFeatures.mediaUnderstanding ||
+                    (isGroup && !db.getSetting("media-replies:" + chatId, true))
+                  ) {
+                    if (qDecision) {
+                      refundGroupFeatureQuota(db, qDecision, {
+                        groupId: chatId,
+                        userId: verifiedSender,
+                        kind: "ai",
+                      });
+                    }
+                    await sock.sendMessage(
+                      chatId,
+                      { text: "Fitur baca foto sedang dimatikan. Ketik isi soalnya dulu ya biar aku kerjakan di Mode Tugas." },
+                      replyOptions,
+                    );
+                    continue;
+                  }
+                  if (!visionConfigured()) {
+                    if (qDecision) {
+                      refundGroupFeatureQuota(db, qDecision, {
+                        groupId: chatId,
+                        userId: verifiedSender,
+                        kind: "ai",
+                      });
+                    }
+                    await sock.sendMessage(
+                      chatId,
+                      { text: "Fitur baca foto soal belum diaktifkan di server. Ketik isi soalnya dulu ya." },
+                      replyOptions,
+                    );
+                    continue;
+                  }
+                  visual = await loadVisual(inlineVisualMedia, visualKind);
+                }
+
+                await sock.sendPresenceUpdate?.("composing", chatId)?.catch(() => {});
+                keepAlive = setInterval(() => {
+                  sock.sendPresenceUpdate?.("composing", chatId)?.catch(() => {});
+                }, 10_000);
+
+                const result = await solveStudy(db, {
+                  scopeKey,
+                  question: parsedMode.inlineQuestion || "",
+                  senderName,
+                  userId: verifiedSender,
+                  groupId: isGroup ? chatId : undefined,
+                  visual,
+                });
+                if (result.busy && qDecision) {
+                  refundGroupFeatureQuota(db, qDecision, {
+                    groupId: chatId,
+                    userId: verifiedSender,
+                    kind: "ai",
+                  });
+                }
+                for (let i = 0; i < result.chunks.length; i++) {
+                  await sock.sendMessage(
+                    chatId,
+                    { text: result.chunks[i] },
+                    i === 0 ? replyOptions : undefined,
+                  );
+                }
+                await sock.sendPresenceUpdate?.("available", chatId)?.catch(() => {});
+                if (broadcastWs) {
+                  broadcastWs("token_usage", { totalUsed: db.getTotalTokensUsed() });
+                }
+              } catch (studyErr) {
+                if (qDecision) {
+                  refundGroupFeatureQuota(db, qDecision, {
+                    groupId: chatId,
+                    userId: verifiedSender,
+                    kind: "ai",
+                  });
+                }
+                console.error("[Router] Study mode error:", studyErr);
+                await sock.sendMessage(
+                  chatId,
+                  {
+                    text:
+                      studyErr instanceof Error &&
+                      /DEEPSEEK_API_KEY|Pertanyaan terlalu panjang|Fitur baca foto|Jawaban mode tugas|belum berhasil membaca|Kirim pertanyaan/.test(
+                        studyErr.message,
+                      )
+                        ? studyErr.message
+                        : "Mode Tugas sedang kesulitan memproses soal ini. Coba kirim ulang sebentar ya.",
+                  },
+                  replyOptions,
+                );
+              } finally {
+                if (keepAlive) clearInterval(keepAlive);
+              }
+              continue;
+            }
             case "rp":
               await sock.sendMessage(chatId, { text: "Kirim .rp di chat pribadi Aiko untuk mulai cerita." }, replyOptions);
               continue;
@@ -5219,6 +5444,104 @@ export function setupRouter(
           ) {
             shouldTriggerAI = true;
           }
+        }
+
+        const activeStudyScopeKey = studyModeKey(chatId, verifiedSender, isGroup);
+        const studyVisualMedia =
+          visualMedia && visualKind !== "sticker" ? visualMedia : undefined;
+        if (
+          shouldTriggerAI &&
+          isStudyModeActive(db, activeStudyScopeKey) &&
+          (messageText.length > 0 || studyVisualMedia)
+        ) {
+          let studyQuotaDecision: ReturnType<typeof consumeGroupFeatureQuota> | null = null;
+          let keepAlive: NodeJS.Timeout | undefined;
+          try {
+            let visual: VisualInput | undefined;
+            if (studyVisualMedia) {
+              if (
+                !globalFeatures.mediaUnderstanding ||
+                (isGroup && !db.getSetting("media-replies:" + chatId, true))
+              ) {
+                await sock.sendMessage(
+                  chatId,
+                  { text: "Fitur baca foto sedang dimatikan. Ketik isi soalnya dulu ya biar aku kerjakan di Mode Tugas." },
+                  replyOptions,
+                );
+                continue;
+              }
+              if (!visionConfigured()) {
+                await sock.sendMessage(
+                  chatId,
+                  { text: "Fitur baca foto soal belum diaktifkan di server. Ketik isi soalnya dulu ya." },
+                  replyOptions,
+                );
+                continue;
+              }
+              visual = await loadVisual(studyVisualMedia, visualKind);
+            }
+
+            const qDecision = await consumeGroupQuotaOrDeny("ai");
+            if (qDecision === false) continue;
+            studyQuotaDecision = qDecision;
+
+            await sock.sendPresenceUpdate?.("composing", chatId)?.catch(() => {});
+            keepAlive = setInterval(() => {
+              sock.sendPresenceUpdate?.("composing", chatId)?.catch(() => {});
+            }, 10_000);
+
+            const result = await solveStudy(db, {
+              scopeKey: activeStudyScopeKey,
+              question: messageText,
+              senderName,
+              userId: verifiedSender,
+              groupId: isGroup ? chatId : undefined,
+              visual,
+            });
+            if (result.busy && studyQuotaDecision) {
+              refundGroupFeatureQuota(db, studyQuotaDecision, {
+                groupId: chatId,
+                userId: verifiedSender,
+                kind: "ai",
+              });
+            }
+            for (let i = 0; i < result.chunks.length; i++) {
+              await sock.sendMessage(
+                chatId,
+                { text: result.chunks[i] },
+                i === 0 ? replyOptions : undefined,
+              );
+            }
+            await sock.sendPresenceUpdate?.("available", chatId)?.catch(() => {});
+            if (broadcastWs) {
+              broadcastWs("token_usage", { totalUsed: db.getTotalTokensUsed() });
+            }
+          } catch (studyErr) {
+            if (studyQuotaDecision) {
+              refundGroupFeatureQuota(db, studyQuotaDecision, {
+                groupId: chatId,
+                userId: verifiedSender,
+                kind: "ai",
+              });
+            }
+            console.error("[Router] Study mode error:", studyErr);
+            await sock.sendMessage(
+              chatId,
+              {
+                text:
+                  studyErr instanceof Error &&
+                  /DEEPSEEK_API_KEY|Pertanyaan terlalu panjang|Fitur baca foto|Jawaban mode tugas|belum berhasil membaca|Kirim pertanyaan/.test(
+                    studyErr.message,
+                  )
+                    ? studyErr.message
+                    : "Mode Tugas sedang kesulitan memproses soal ini. Coba kirim ulang sebentar ya.",
+              },
+              replyOptions,
+            );
+          } finally {
+            if (keepAlive) clearInterval(keepAlive);
+          }
+          continue;
         }
 
         if (shouldTriggerAI && messageText && !visualMedia) {

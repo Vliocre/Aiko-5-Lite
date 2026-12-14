@@ -81,7 +81,7 @@ const menuTopics = [
   {
     key: "harian", label: "PR, uang & pengingat",
     guide: [
-      "*Catatan harian*\n`.pr` atau `.tugas` untuk melihat PR.\n`.uang` atau `.budget` untuk mengecek uang saku.\n`.koreksi boba | 15rb` untuk meralat harga jajan.\n`.wishlist` atau `.keinginan` untuk melihat daftar keinginan.",
+      "*Catatan harian & Mode Tugas*\n`.mode tugas` untuk masuk mode pengerjaan soal (penalaran mendalam + cari referensi web/Google otomatis); `.mode normal` / `.mode off` untuk keluar.\n`.pr` atau `.tugas` untuk melihat daftar PR.\n`.uang` atau `.budget` untuk mengecek uang saku.\n`.koreksi boba | 15rb` untuk meralat harga jajan.\n`.wishlist` atau `.keinginan` untuk melihat daftar keinginan.",
       "*Pasang pengingat*\n`.remind 10 menit | angkat jemuran`\n`.reminders` untuk melihat pengingat aktif.\n`.batalremind 2` untuk membatalkan pengingat nomor 2.",
     ],
   },
@@ -210,6 +210,7 @@ export function aikoAllCommands(db?: Database): string {
     ].join("\n"),
     [
       "*AI & Roleplay*",
+      "`.mode tugas` (`.mode normal`, `.mode off`, `.mode tugas reset`) — Mode pengerjaan tugas dengan penalaran mendalam + pencarian web/Google",
       "`.curhat`, `.curhataiko`, `.cerita` — Ngobrol / curhat dengan Aiko",
       "`.rp` — Mode roleplay di chat pribadi",
     ].join("\n"),
