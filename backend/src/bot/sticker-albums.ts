@@ -99,8 +99,9 @@ export class StickerAlbums {
 
   remember(message: proto.IWebMessageInfo) {
     if (this.prune()) this.persist();
-    const { remoteJid: chat, id } = message.key || {};
-    if (!chat || !id || message.key.fromMe) return;
+    const key = message.key;
+    const { remoteJid: chat, id } = key || {};
+    if (!chat || !id || key?.fromMe) return;
     const content = albumContent(message.message);
     if (!content || !(content.albumMessage || content.imageMessage || content.videoMessage)) return;
     const association = albumAssociation(message.message);
@@ -112,7 +113,7 @@ export class StickerAlbums {
       if (!privateChat || parentKey.fromMe !== true ||
         !this.ownAddresses.has(jidNormalizedUser(parentKey.remoteJid))) return;
     }
-    const sender = message.key.participant || message.participant || chat;
+    const sender = key?.participant || message.participant || chat;
     this.entries.set(JSON.stringify([chat, sender, id]), {
       chat, id, sender, parent: parentKey?.id || undefined, content, at: this.clock(),
       sentAt: message.messageTimestamp ? Number(message.messageTimestamp) * 1000 : this.clock(),

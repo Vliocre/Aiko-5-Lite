@@ -6,6 +6,8 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   proto,
   useMultiFileAuthState,
+  WAMessage,
+  WAMessageKey,
   WASocket,
   ConnectionState,
 } from "@whiskeysockets/baileys";
@@ -18,9 +20,6 @@ import qrcode from "qrcode-terminal";
 import { cacheGroupMetadata } from "./group-metadata-cache";
 import { Database } from "../db/database";
 import { extractLidPhonePairs } from "./identity";
-import { installAudioStickerProtoSupport } from "./audio-sticker";
-
-installAudioStickerProtoSupport();
 
 const MAX_SENT_MESSAGE_CACHE = 512;
 let signalSessionGuardInstalled = false;
@@ -291,12 +290,22 @@ export class WAConnection {
     installSignalSessionGuard();
   }
 
-  public rememberMessage(id: string | null | undefined, message: proto.IMessage | null | undefined): void {
-    if (!id || !message) return;
-    if (this.sentMessages.has(id)) {
-      this.sentMessages.delete(id);
+  public rememberMessage(
+    keyOrId: WAMessageKey | string | null | undefined,
+    message: proto.IMessage | null | undefined,
+  ): void {
+    if (!keyOrId || !message) return;
+    const cacheKey =
+      typeof keyOrId === "string"
+        ? keyOrId
+        : keyOrId.id
+          ? `${keyOrId.remoteJid || ""}:${keyOrId.id}:${keyOrId.fromMe ? "me" : "them"}`
+          : "";
+    if (!cacheKey) return;
+    if (this.sentMessages.has(cacheKey)) {
+      this.sentMessages.delete(cacheKey);
     }
-    this.sentMessages.set(id, message);
+    this.sentMessages.set(cacheKey, message);
     while (this.sentMessages.size > MAX_SENT_MESSAGE_CACHE) {
       const oldestKey = this.sentMessages.keys().next().value;
       if (!oldestKey) break;
@@ -304,9 +313,14 @@ export class WAConnection {
     }
   }
 
-  public getCachedMessage(id: string | null | undefined): proto.IMessage | undefined {
-    if (!id) return undefined;
-    return this.sentMessages.get(id);
+  public getCachedMessage(
+    keyOrId: WAMessageKey | string | null | undefined,
+  ): proto.IMessage | undefined {
+    if (!keyOrId) return undefined;
+    if (typeof keyOrId === "string") return this.sentMessages.get(keyOrId);
+    if (!keyOrId.id) return undefined;
+    const cacheKey = `${keyOrId.remoteJid || ""}:${keyOrId.id}:${keyOrId.fromMe ? "me" : "them"}`;
+    return this.sentMessages.get(cacheKey);
   }
 
   public connect(): Promise<WASocket> {
@@ -333,10 +347,14 @@ export class WAConnection {
       repairCorruptedSignalSessions(this.authDir);
       const silentLogger = pino({ level: "silent" });
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
-      const webVersion = await fetchLatestWaWebVersion({ timeout: 15_000 });
+      const webVersion = await fetchLatestWaWebVersion({
+        signal: AbortSignal.timeout(15_000),
+      });
       const { version } = webVersion.isLatest
         ? webVersion
-        : await fetchLatestBaileysVersion({ timeout: 15_000 });
+        : await fetchLatestBaileysVersion({
+            signal: AbortSignal.timeout(15_000),
+          });
       const socket = makeWASocket({
         version,
         logger: silentLogger,
@@ -348,7 +366,7 @@ export class WAConnection {
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: true,
-        getMessage: async (key) => this.getCachedMessage(key.id),
+        getMessage: async (key) => this.getCachedMessage(key),
       });
       const stopBufferGuard = guardEventBuffer(socket.ev);
       socket.ws.on("message", () => { this.lastPacketAt = Date.now(); });
@@ -360,13 +378,13 @@ export class WAConnection {
       socket.sendMessage = (async (jid, content, options) => {
         const sent = await origSendMessage(jid, content, options);
         if (sent?.key?.id && sent.message) {
-          this.rememberMessage(sent.key.id, sent.message);
+          this.rememberMessage(sent.key, sent.message);
         }
         return sent;
       }) as typeof socket.sendMessage;
       let routerAttached = false;
       const pendingUpserts: Array<{
-        messages: proto.IWebMessageInfo[];
+        messages: WAMessage[];
         type: "notify" | "append";
       }> = [];
       socket.ev.on("messaging-history.set", ({ contacts }) => {
@@ -385,7 +403,7 @@ export class WAConnection {
         }
         for (const m of messages) {
           if (m.key?.id && m.message) {
-            this.rememberMessage(m.key.id, m.message);
+            this.rememberMessage(m.key, m.message);
           }
           if (m.pushName) {
             const jid = m.key?.participant || m.key?.remoteJid;

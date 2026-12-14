@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { makeEventBuffer } from "@whiskeysockets/baileys";
 import pino from "pino";
-import { guardEventBuffer, installSignalSessionGuard } from "../src/bot/connection";
+import { guardEventBuffer, installSignalSessionGuard, WAConnection } from "../src/bot/connection";
 
 test("internal Baileys buffered functions deliver messages across repeated batches", async () => {
   const ev = makeEventBuffer(pino({ level: "silent" }));
@@ -47,28 +47,32 @@ test("stopping the buffer guard leaves the old socket untouched", async () => {
   ev.flush();
 });
 
-test("Signal guard preserves decryption errors instead of reporting missing sessions", async () => {
-  installSignalSessionGuard();
-  const { SessionCipher, SessionRecord, ProtocolAddress, curve } = require("libsignal");
-  const session = SessionRecord.createEntry();
-  const identity = curve.generateKeyPair();
-  session.registrationId = 1;
-  session.currentRatchet = {
-    ephemeralKeyPair: curve.generateKeyPair(),
-    lastRemoteEphemeralKey: identity.pubKey,
-    previousCounter: 0,
-    rootKey: Buffer.alloc(32),
-  };
-  session.indexInfo = {
-    baseKey: identity.pubKey, baseKeyType: 1,
-    closed: -1, used: 1, created: 1, remoteIdentityKey: identity.pubKey,
-  };
-  const before = session.serialize();
-  const cipher = new SessionCipher({}, new ProtocolAddress("regression", 1));
-  await assert.rejects(
-    cipher.decryptWithSessions(Buffer.from([0]), [session]),
-    /Incompatible version number on WhisperMessage/,
+test("Signal guard stays safe on Baileys v7 Rust libsignal and getMessage isolates fromMe keys", () => {
+  assert.doesNotThrow(() => installSignalSessionGuard());
+  const libsignal = require("libsignal");
+  assert.equal(typeof libsignal.decrypt, "function");
+
+  const conn = new WAConnection("auth_info_baileys_test_cache", false);
+  const incomingMsg = { conversation: "received from peer" };
+  const outgoingMsg = { conversation: "sent by bot" };
+  conn.rememberMessage(
+    { remoteJid: "628111@s.whatsapp.net", id: "MSG1", fromMe: false },
+    incomingMsg,
   );
-  assert.deepEqual(session.serialize(), before);
-  await assert.rejects(cipher.decryptWithSessions(Buffer.from([0]), []), /No sessions available/);
+  conn.rememberMessage(
+    { remoteJid: "628111@s.whatsapp.net", id: "MSG1", fromMe: true },
+    outgoingMsg,
+  );
+  assert.deepEqual(
+    conn.getCachedMessage({ remoteJid: "628111@s.whatsapp.net", id: "MSG1", fromMe: false }),
+    incomingMsg,
+  );
+  assert.deepEqual(
+    conn.getCachedMessage({ remoteJid: "628111@s.whatsapp.net", id: "MSG1", fromMe: true }),
+    outgoingMsg,
+  );
+  assert.equal(
+    conn.getCachedMessage({ remoteJid: "628999@s.whatsapp.net", id: "MSG1", fromMe: true }),
+    undefined,
+  );
 });

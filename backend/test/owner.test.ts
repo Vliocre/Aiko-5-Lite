@@ -165,6 +165,28 @@ test("private LID lookup trusts only approved server pairs and refreshes after c
     assert.equal(lookups, 2);
     const offline = { onWhatsApp: async () => { throw new Error("offline"); } } as unknown as WASocket;
     assert.equal(await senderPhone(offline, "555555555555555@lid"), "555555555555555@lid");
+
+    // Baileys v7 native signalRepository.lidMapping.getLIDsForPNs path
+    process.env.ALLOWED_CHAT_NUMBERS = "081111222255";
+    let lidLookups = 0;
+    const v7Sock = {
+      signalRepository: {
+        lidMapping: {
+          getLIDsForPNs: async (phones: string[]) => {
+            lidLookups++;
+            assert.deepEqual(phones, ["6281111222255@s.whatsapp.net"]);
+            return [
+              { pn: "6281111222255@s.whatsapp.net", lid: "888888888888888@lid" },
+              { pn: "6289999999999@s.whatsapp.net", lid: "999999999999999@lid" },
+            ];
+          },
+        },
+      },
+      onWhatsApp: async () => [{ jid: "6281111222255@s.whatsapp.net", exists: true }],
+    } as unknown as WASocket;
+    assert.equal(await senderPhone(v7Sock, "888888888888888@lid"), "6281111222255@s.whatsapp.net");
+    assert.equal(await senderPhone(v7Sock, "999999999999999@lid"), "999999999999999@lid");
+    assert.equal(lidLookups, 1);
   } finally {
     if (previous === undefined) delete process.env.ALLOWED_CHAT_NUMBERS;
     else process.env.ALLOWED_CHAT_NUMBERS = previous;

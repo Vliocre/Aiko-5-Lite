@@ -64,18 +64,32 @@ export function isAllowedChatSender(userId: string): boolean {
 async function allowedPhoneForLid(sock: WASocket, sender: string): Promise<string | undefined> {
   const phones = [...new Set((process.env.ALLOWED_CHAT_NUMBERS || "")
     .split(",").map(number => ownerJid(number)).filter((phone): phone is string => Boolean(phone)))];
-  if (!phones.length || typeof sock.onWhatsApp !== "function") return;
+  const lidMapping = sock.signalRepository?.lidMapping;
+  const hasLidStore = typeof lidMapping?.getLIDsForPNs === "function";
+  const hasOnWhatsApp = typeof sock.onWhatsApp === "function";
+  if (!phones.length || (!hasLidStore && !hasOnWhatsApp)) return;
   const configuration = phones.join(",");
   let lookup = allowedPhoneLookups.get(sock);
   if (!lookup || lookup.configuration !== configuration || lookup.expiresAt <= Date.now()) {
     const result = (async () => {
       const mapping = new Map<string, string>();
       try {
-        // Query configured numbers, then trust only their server-returned LID pair.
-        for (const contact of await sock.onWhatsApp(...phones) || []) {
-          const phone = jidNormalizedUser(contact.jid);
-          const lid = typeof contact.lid === "string" ? ownerLid(contact.lid) : undefined;
-          if (contact.exists === true && phones.includes(phone) && lid) mapping.set(lid, phone);
+        // Baileys v7 resolves PN -> LID pairs through signalRepository.lidMapping.
+        if (hasLidStore) {
+          for (const pair of (await lidMapping.getLIDsForPNs(phones)) || []) {
+            const phone = jidNormalizedUser(pair.pn);
+            const lid = ownerLid(pair.lid);
+            if (phones.includes(phone) && lid) mapping.set(lid, phone);
+          }
+        }
+        // Fallback for older mocks/sockets where onWhatsApp still returns a server LID pair.
+        if (!mapping.size && hasOnWhatsApp) {
+          for (const contact of (await sock.onWhatsApp(...phones)) || []) {
+            const phone = jidNormalizedUser(contact.jid);
+            const rawLid = (contact as { lid?: unknown }).lid;
+            const lid = typeof rawLid === "string" ? ownerLid(rawLid) : undefined;
+            if (contact.exists === true && phones.includes(phone) && lid) mapping.set(lid, phone);
+          }
         }
       } catch {
         // A failed lookup must not authorize an unknown sender.

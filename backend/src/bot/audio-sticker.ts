@@ -50,16 +50,10 @@ const DEFAULT_WIRE_PROFILE: AudioStickerWireProfile = {
 };
 
 export interface ExtendedStickerMessage extends proto.Message.IStickerMessage {
-  premium?: number | null;
-  emojis?: string | null;
-  audioMessage?: proto.Message.IAudioMessage | null;
   _unknownTags?: number[];
 }
 
-export interface ExtendedMessage extends proto.IMessage {
-  audioStickerMessage?: proto.Message.IFutureProofMessage | null;
-  stickerMessage?: ExtendedStickerMessage | null;
-}
+export type ExtendedMessage = proto.IMessage;
 
 export interface DecodedAudioStickerInfo {
   wrapped134: boolean;
@@ -117,231 +111,12 @@ export function findSentAudioSticker(db: Database, chatId: string, messageId?: s
   }
 }
 
-let protoPatched = false;
-
 /**
- * Extends Baileys 6.7.x WAProto at runtime with WhatsApp's Sound Sticker fields
- * (StickerMessage.audioMessage = 26, premium = 24, emojis = 25, and Message.audioStickerMessage = 134)
- * verified against WAWebProtobufsE2E.proto, without modifying node_modules on disk.
+ * Baileys 7.2.2 natively includes WAProto definitions for WhatsApp Sound Stickers
+ * (Message.audioStickerMessage = 134, StickerMessage.audioMessage = 26, premium = 24, emojis = 25).
+ * Kept as a no-op export for callers that still invoke initialization hooks.
  */
-export function installAudioStickerProtoSupport(): void {
-  if (protoPatched) return;
-  protoPatched = true;
-
-  const StickerMsg = proto.Message.StickerMessage as any;
-  const AudioMsg = proto.Message.AudioMessage as any;
-  const FutureProofMsg = proto.Message.FutureProofMessage as any;
-  const RootMsg = proto.Message as any;
-
-  if (!StickerMsg || !AudioMsg || !FutureProofMsg || !RootMsg) return;
-
-  // --- 1. Patch proto.Message.StickerMessage (fields 24, 25, 26) ---
-  const origStickerEncode = StickerMsg.encode;
-  StickerMsg.encode = function encodeWithAudio(message: ExtendedStickerMessage, writer?: any) {
-    const w = origStickerEncode.call(this, message, writer);
-    if (message) {
-      if (message.premium != null && Object.prototype.hasOwnProperty.call(message, "premium")) {
-        // field 24, wireType 0 (varint): (24 << 3) | 0 = 192
-        w.uint32(192).int32(message.premium);
-      }
-      if (message.emojis != null && Object.prototype.hasOwnProperty.call(message, "emojis")) {
-        // field 25, wireType 2 (length-delimited): (25 << 3) | 2 = 202
-        w.uint32(202).string(message.emojis);
-      }
-      if (
-        message.audioMessage != null &&
-        Object.prototype.hasOwnProperty.call(message, "audioMessage")
-      ) {
-        // field 26, wireType 2 (length-delimited): (26 << 3) | 2 = 210
-        AudioMsg.encode(message.audioMessage, w.uint32(210).fork()).ldelim();
-      }
-    }
-    return w;
-  };
-
-  const origStickerDecode = StickerMsg.decode;
-  StickerMsg.decode = function decodeWithAudio(readerOrBuf: any, length?: number) {
-    const isReader =
-      readerOrBuf &&
-      typeof readerOrBuf.uint32 === "function" &&
-      typeof readerOrBuf.skipType === "function";
-    const startPos = isReader ? readerOrBuf.pos : 0;
-    const endPos = isReader
-      ? length === undefined
-        ? readerOrBuf.len
-        : startPos + length
-      : length === undefined
-        ? readerOrBuf.length
-        : length;
-
-    const decoded: ExtendedStickerMessage = origStickerDecode.call(this, readerOrBuf, length);
-
-    // Lightweight second pass over the exact byte slice to extract fields 24..26 skipped by origStickerDecode
-    const unknownTags: number[] = [];
-    const scanExtra = (rdr: any, limit: number) => {
-      while (rdr.pos < limit) {
-        const tag = rdr.uint32();
-        const fieldNo = tag >>> 3;
-        if (fieldNo === 24) {
-          decoded.premium = rdr.int32();
-        } else if (fieldNo === 25) {
-          decoded.emojis = rdr.string();
-        } else if (fieldNo === 26) {
-          decoded.audioMessage = AudioMsg.decode(rdr, rdr.uint32());
-        } else {
-          if (fieldNo > 22) unknownTags.push(fieldNo);
-          rdr.skipType(tag & 7);
-        }
-      }
-    };
-    if (isReader) {
-      const savedEnd = readerOrBuf.pos;
-      readerOrBuf.pos = startPos;
-      scanExtra(readerOrBuf, endPos);
-      readerOrBuf.pos = savedEnd;
-    } else if (readerOrBuf instanceof Uint8Array) {
-      const pbReader = createProtobufReader(readerOrBuf);
-      if (pbReader) {
-        scanExtra(pbReader, Math.min(endPos, pbReader.len));
-      }
-    }
-    if (unknownTags.length > 0) {
-      decoded._unknownTags = unknownTags;
-    }
-    return decoded;
-  };
-
-  const origStickerFromObject = StickerMsg.fromObject;
-  StickerMsg.fromObject = function fromObjectWithAudio(object: any) {
-    const out: ExtendedStickerMessage = origStickerFromObject.call(this, object);
-    if (object && typeof object === "object") {
-      if (object.premium != null) out.premium = Number(object.premium) | 0;
-      if (object.emojis != null) out.emojis = String(object.emojis);
-      if (object.audioMessage != null) {
-        out.audioMessage = AudioMsg.fromObject(object.audioMessage);
-      }
-    }
-    return out;
-  };
-
-  const origStickerToObject = StickerMsg.toObject;
-  StickerMsg.toObject = function toObjectWithAudio(message: ExtendedStickerMessage, options?: any) {
-    const out = origStickerToObject.call(this, message, options);
-    if (message?.premium != null && Object.prototype.hasOwnProperty.call(message, "premium")) {
-      out.premium = message.premium;
-    }
-    if (message?.emojis != null && Object.prototype.hasOwnProperty.call(message, "emojis")) {
-      out.emojis = message.emojis;
-    }
-    if (
-      message?.audioMessage != null &&
-      Object.prototype.hasOwnProperty.call(message, "audioMessage")
-    ) {
-      out.audioMessage = AudioMsg.toObject(message.audioMessage, options);
-    }
-    return out;
-  };
-
-  // --- 2. Patch proto.Message (field 134: FutureProofMessage audioStickerMessage) ---
-  const origMsgEncode = RootMsg.encode;
-  RootMsg.encode = function encodeMessageWithAudioSticker(message: ExtendedMessage, writer?: any) {
-    const w = origMsgEncode.call(this, message, writer);
-    if (
-      message &&
-      message.audioStickerMessage != null &&
-      Object.prototype.hasOwnProperty.call(message, "audioStickerMessage")
-    ) {
-      // field 134, wireType 2 (length-delimited): (134 << 3) | 2 = 1074
-      FutureProofMsg.encode(message.audioStickerMessage, w.uint32(1074).fork()).ldelim();
-    }
-    return w;
-  };
-
-  const origMsgDecode = RootMsg.decode;
-  RootMsg.decode = function decodeMessageWithAudioSticker(readerOrBuf: any, length?: number) {
-    const isReader =
-      readerOrBuf &&
-      typeof readerOrBuf.uint32 === "function" &&
-      typeof readerOrBuf.skipType === "function";
-    const startPos = isReader ? readerOrBuf.pos : 0;
-    const endPos = isReader
-      ? length === undefined
-        ? readerOrBuf.len
-        : startPos + length
-      : length === undefined
-        ? readerOrBuf.length
-        : length;
-
-    const decoded: ExtendedMessage = origMsgDecode.call(this, readerOrBuf, length);
-
-    if (isReader) {
-      const savedEnd = readerOrBuf.pos;
-      readerOrBuf.pos = startPos;
-      while (readerOrBuf.pos < endPos) {
-        const tag = readerOrBuf.uint32();
-        if ((tag >>> 3) === 134) {
-          decoded.audioStickerMessage = FutureProofMsg.decode(readerOrBuf, readerOrBuf.uint32());
-        } else {
-          readerOrBuf.skipType(tag & 7);
-        }
-      }
-      readerOrBuf.pos = savedEnd;
-    } else if (readerOrBuf instanceof Uint8Array) {
-      const pbReader = createProtobufReader(readerOrBuf);
-      if (pbReader) {
-        const limit = Math.min(endPos, pbReader.len);
-        while (pbReader.pos < limit) {
-          const tag = pbReader.uint32();
-          if ((tag >>> 3) === 134) {
-            decoded.audioStickerMessage = FutureProofMsg.decode(pbReader, pbReader.uint32());
-          } else {
-            pbReader.skipType(tag & 7);
-          }
-        }
-      }
-    }
-    return decoded;
-  };
-
-  const origMsgFromObject = RootMsg.fromObject;
-  RootMsg.fromObject = function fromObjectMessageWithAudioSticker(object: any) {
-    const out: ExtendedMessage = origMsgFromObject.call(this, object);
-    if (object && typeof object === "object" && object.audioStickerMessage != null) {
-      out.audioStickerMessage = FutureProofMsg.fromObject(object.audioStickerMessage);
-    }
-    return out;
-  };
-
-  const origMsgToObject = RootMsg.toObject;
-  RootMsg.toObject = function toObjectMessageWithAudioSticker(message: ExtendedMessage, options?: any) {
-    const out = origMsgToObject.call(this, message, options);
-    if (
-      message?.audioStickerMessage != null &&
-      Object.prototype.hasOwnProperty.call(message, "audioStickerMessage")
-    ) {
-      out.audioStickerMessage = FutureProofMsg.toObject(message.audioStickerMessage, options);
-    }
-    return out;
-  };
-}
-
-let cachedReaderCtor: any = null;
-function createProtobufReader(buf: Uint8Array): any {
-  if (!cachedReaderCtor) {
-    try {
-      // Reuse the exact protobufjs Reader bundled with @whiskeysockets/baileys
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const pb = require("protobufjs/minimal");
-      cachedReaderCtor = pb?.Reader || null;
-    } catch {
-      cachedReaderCtor = null;
-    }
-  }
-  return cachedReaderCtor ? cachedReaderCtor.create(buf) : null;
-}
-
-// Install immediately when module loads so Baileys decodes/encodes fields 26 & 134 from startup
-installAudioStickerProtoSupport();
+export function installAudioStickerProtoSupport(): void {}
 
 /**
  * Unwraps a raw Baileys IMessage if it carries a WhatsApp Audio Sticker either inside
@@ -1262,8 +1037,10 @@ export function buildAudioStickerProtoMessage(
 }
 
 /**
- * Uploads both the WebP sticker and the OGG Opus audio track to WhatsApp Media CDN
- * and relays the native WhatsApp Audio Sticker protobuf stanza over Baileys.
+ * Sends a WhatsApp Sound Sticker using Baileys 7.2.2's native `{ sticker, sound }` API
+ * (wrapped in `audioStickerMessage` with `<enc mediatype="sticker">`), falling back to
+ * low-level `prepareWAMessageMedia` + `relayMessage` only for explicit non-default wire overrides
+ * (`direct26`, `ptt`, `waveform`, `emojis`) or low-level socket mocks.
  */
 export async function sendAudioSticker(
   sock: WASocket,
@@ -1275,24 +1052,56 @@ export async function sendAudioSticker(
     profileOverride?: Partial<AudioStickerWireProfile>;
   },
 ): Promise<string> {
-  installAudioStickerProtoSupport();
-
   const baseProfile = getAudioStickerWireProfile(opts?.db);
   const profile: AudioStickerWireProfile = {
     ...baseProfile,
     ...(opts?.profileOverride || {}),
   };
 
-  const upload = (sock as any).waUploadToServer;
-  if (typeof upload !== "function") {
-    throw new Error("Koneksi upload media WhatsApp belum siap.");
-  }
-
   // Distinguish audio variants of the same visual in WhatsApp's sticker cache.
   const stickerWebp = addExifMetadata(
     payload.webp, payload.watermark?.packName ?? "Aiko", payload.watermark?.author ?? "Stiker Audio Aiko",
     createHash("sha256").update(payload.audio.ogg).digest("hex"),
   );
+
+  const hasCustomWireOverride = Boolean(
+    opts?.profileOverride &&
+      (opts.profileOverride.wrapped134 === false ||
+        opts.profileOverride.ptt ||
+        opts.profileOverride.includeWaveform),
+  );
+  const useNativeBaileysSend =
+    profile.wrapped134 &&
+    !hasCustomWireOverride &&
+    !payload.emojis &&
+    typeof sock.sendMessage === "function";
+
+  if (useNativeBaileysSend) {
+    console.log(
+      `[AudioSticker] Sending .sa (native Baileys 7.2.2): webp=${payload.webp.length}B, audio=${payload.audio.ogg.length}B ${payload.audio.seconds}s, animated=${payload.isAnimated}`,
+    );
+    const sent = await sock.sendMessage(
+      chatId,
+      {
+        sticker: stickerWebp,
+        sound: payload.audio.ogg,
+        isAnimated: payload.isAnimated,
+        width: 512,
+        height: 512,
+      },
+      opts?.quoted ? { quoted: opts.quoted } : undefined,
+    );
+    const msgId = sent?.key?.id || generateMessageIDV2(sock.user?.id);
+    if (opts?.db && sent?.message) {
+      rememberSentAudioSticker(opts.db, chatId, msgId, sent.message);
+    }
+    return msgId;
+  }
+
+  const upload = (sock as any).waUploadToServer;
+  if (typeof upload !== "function") {
+    throw new Error("Koneksi upload media WhatsApp belum siap.");
+  }
 
   const audioUploadContent: Record<string, unknown> = {
     audio: payload.audio.ogg,
@@ -1303,42 +1112,14 @@ export async function sendAudioSticker(
     audioUploadContent.ptt = true;
   }
 
-  // Baileys encryptedStream() calls encFileWriteStream.end() without awaiting 'finish'.
-  // When mediaConn is cached on Windows, waUploadToServer can call createReadStream() before
-  // the encrypted temp file finishes flushing to disk, uploading 0 bytes or truncated audio.
-  const waitForFlushedFile = async (filePath: string, expectedMinBytes: number): Promise<void> => {
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
-      try {
-        const st = await fsp.stat(filePath);
-        if (st.size >= expectedMinBytes) return;
-      } catch {
-        // Encrypted write stream is still opening/flushing on disk
-      }
-      await new Promise((r) => setTimeout(r, 10));
-    }
-  };
-  const expectedUploadSize = (plainBytes: number, filePath: string): number =>
-    filePath.endsWith("-enc")
-      ? (Math.floor(plainBytes / 16) + 1) * 16 + 10
-      : plainBytes;
-  const safeUpload = async (filePath: string, uploadOpts: any) => {
-    const plainBytes =
-      uploadOpts?.mediaType === "sticker"
-        ? stickerWebp.length
-        : payload.audio.ogg.length;
-    await waitForFlushedFile(filePath, expectedUploadSize(plainBytes, filePath));
-    return upload(filePath, uploadOpts);
-  };
-
   const [stickerPrepared, audioPrepared] = await Promise.all([
     prepareWAMessageMedia(
       { sticker: stickerWebp },
-      { upload: safeUpload, jid: chatId },
+      { upload, jid: chatId },
     ),
     prepareWAMessageMedia(
       audioUploadContent as any,
-      { upload: safeUpload, jid: chatId },
+      { upload, jid: chatId },
     ),
   ]);
 

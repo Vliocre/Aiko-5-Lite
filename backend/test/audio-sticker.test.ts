@@ -9,7 +9,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import ffmpeg from "@ffmpeg-installer/ffmpeg";
 import sharp from "sharp";
-import { proto, WASocket } from "@whiskeysockets/baileys";
+import { generateWAMessageContent, normalizeMessageContent, proto, WASocket } from "@whiskeysockets/baileys";
 import { Database } from "../src/db/database";
 import { setupRouter } from "../src/bot/router";
 import {
@@ -145,6 +145,8 @@ test("installAudioStickerProtoSupport encodes & decodes WAProto field 134 (audio
 
   const wireBytes = proto.Message.encode(wrapped as proto.IMessage).finish();
   const decoded = proto.Message.decode(wireBytes) as ExtendedMessage;
+  const normalized = normalizeMessageContent(decoded);
+  assert.ok(normalized?.stickerMessage?.audioMessage, "Baileys 7.2.2 normalizeMessageContent must unwrap audioStickerMessage natively");
   const info = extractAudioStickerInfo(decoded);
 
   assert.ok(info, "Decoded protobuf must preserve audioStickerMessage (134) & audioMessage (26)");
@@ -535,6 +537,73 @@ test("sendAudioSticker waits for encrypted media temp files to flush before uplo
   const variant = extractAudioStickerInfo(relayedMessage!);
   assert.notDeepEqual(Buffer.from(variant!.stickerMessage.fileSha256!), originalHash);
 
+});
+
+test("sendAudioSticker uses Baileys 7.2.2 native { sticker, sound } API and generates valid audioStickerMessage", async (t) => {
+  const savedDb = new Database(":memory:");
+  t.after(() => savedDb.close());
+  const mp4WithSound = await makeSyntheticMp4(true);
+  const payload = await videoToAudioStickerAssets(mp4WithSound, "Aiko", "Stiker Audio Aiko");
+  payload.watermark = { packName: "Native7", author: "Aiko" };
+
+  let sentContent: any = null;
+  let sentOptions: any = null;
+  let generatedContent: proto.IMessage | null = null;
+  const uploadCalls: string[] = [];
+
+  const nativeSock = {
+    user: { id: "6281111111111@s.whatsapp.net" },
+    sendMessage: async (jid: string, content: any, options?: any) => {
+      sentContent = content;
+      sentOptions = options;
+      generatedContent = await generateWAMessageContent(content, {
+        jid,
+        userJid: "6281111111111@s.whatsapp.net",
+        upload: async (_filePath: string, opts: { mediaType: string }) => {
+          uploadCalls.push(opts.mediaType);
+          return {
+            mediaUrl: `https://mmg.whatsapp.net/v/t62.12345-24/${opts.mediaType}`,
+            directPath: `/v/t62.12345-24/${opts.mediaType}`,
+          };
+        },
+      } as any);
+      return {
+        key: { remoteJid: jid, id: "NATIVE_722_ID", fromMe: true },
+        message: generatedContent,
+      };
+    },
+  } as unknown as WASocket;
+
+  const quotedMsg = {
+    key: { remoteJid: "6282222222222@s.whatsapp.net", id: "Q1" },
+    message: { conversation: ".sa" },
+  } as any;
+
+  const msgId = await sendAudioSticker(nativeSock, "6282222222222@s.whatsapp.net", payload, {
+    db: savedDb,
+    quoted: quotedMsg,
+  });
+
+  assert.equal(msgId, "NATIVE_722_ID");
+  assert.ok(Buffer.isBuffer(sentContent?.sticker));
+  assert.ok(Buffer.isBuffer(sentContent?.sound));
+  assert.equal(sentContent.isAnimated, true);
+  assert.equal(sentContent.width, 512);
+  assert.equal(sentContent.height, 512);
+  assert.equal(sentOptions?.quoted?.key?.id, "Q1");
+  assert.deepEqual([...uploadCalls].sort(), ["audio", "sticker"]);
+
+  const decodedInfo = extractAudioStickerInfo(
+    proto.Message.decode(proto.Message.encode(generatedContent!).finish()),
+  );
+  assert.ok(decodedInfo);
+  assert.equal(decodedInfo.wrapped134, true);
+  assert.equal(decodedInfo.stickerMessage.isAnimated, true);
+  assert.equal(decodedInfo.audioMessage.mimetype, "audio/ogg; codecs=opus");
+  assert.ok((decodedInfo.audioMessage.seconds || 0) >= 1);
+
+  const cached = findSentAudioSticker(savedDb, "6282222222222@s.whatsapp.net", msgId);
+  assert.ok(cached?.audioMessage?.mediaKey?.length);
 });
 
 test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth 8-10s clips, custom trim ranges, and non-square transparency", async () => {

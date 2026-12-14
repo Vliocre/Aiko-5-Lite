@@ -1,8 +1,13 @@
-import { Contact, WASocket, jidNormalizedUser } from "@whiskeysockets/baileys";
+import { WASocket, jidNormalizedUser } from "@whiskeysockets/baileys";
 
-export function contactAddresses(
-  contact?: Pick<Contact, "id" | "jid" | "lid"> & { phoneNumber?: string | null },
-): string[] {
+export interface AddressableContact {
+  id?: string | null;
+  jid?: string | null;
+  lid?: string | null;
+  phoneNumber?: string | null;
+}
+
+export function contactAddresses(contact?: AddressableContact): string[] {
   return [contact?.id, contact?.jid, contact?.lid, contact?.phoneNumber]
     .filter((id): id is string => Boolean(id))
     .map((id) => jidNormalizedUser(id))
@@ -13,7 +18,7 @@ export function contactAddresses(
  * Extracts verified (lid -> @s.whatsapp.net) identity pairs from Baileys group participants.
  */
 export function extractLidPhonePairs(
-  participants?: Array<Pick<Contact, "id" | "jid" | "lid"> & { phoneNumber?: string | null }>,
+  participants?: Array<AddressableContact>,
 ): Array<{ lid: string; phoneJid: string }> {
   if (!Array.isArray(participants)) return [];
   const pairs: Array<{ lid: string; phoneJid: string }> = [];

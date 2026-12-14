@@ -11,13 +11,12 @@ const seen = new Set<string>();
 let busy = false;
 connection.eventEmitter.on("connected", (socket: WASocket) => {
   const botAddresses = new Set([chat]);
-  void socket.onWhatsApp(chat).then(results => {
-    for (const result of results || []) {
-      if (result.exists && jidNormalizedUser(result.jid) === chat && typeof result.lid === "string") {
-        botAddresses.add(jidNormalizedUser(result.lid));
-      }
-    }
-  }).catch(() => {});
+  const lidMapping = socket.signalRepository?.lidMapping;
+  if (typeof lidMapping?.getLIDForPN === "function") {
+    void lidMapping.getLIDForPN(chat).then(lid => {
+      if (lid) botAddresses.add(jidNormalizedUser(lid));
+    }).catch(() => {});
+  }
   console.log("Siap. Balas MP4 di chat Aiko dengan .sw diikuti nomor penonton, dipisahkan koma.");
   socket.ev.on("messages.upsert", async ({ type, messages }) => {
     if (type !== "notify") return;

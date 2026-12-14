@@ -653,11 +653,11 @@ export function setupRouter(
     db.setSetting("router:processed_msg_ids", [...processedMsgIds]);
   };
 
-  let pendingAppendMessages: proto.IWebMessageInfo[] = [];
+  let pendingAppendMessages: WAMessage[] = [];
   let appendTimer: NodeJS.Timeout | null = null;
 
   const processUpsertBatch = async (
-    rawMessages: proto.IWebMessageInfo[],
+    rawMessages: WAMessage[],
     type: string,
   ) => {
     // 1. Scan batch for revokes (deleted messages), edits, and unread keys
@@ -719,7 +719,7 @@ export function setupRouter(
     );
 
     const effectiveMessages: Array<
-      proto.IWebMessageInfo & { _editedTargetId?: string }
+      WAMessage & { _editedTargetId?: string }
     > = [];
     const maxOfflineAgeMs = 7 * 24 * 3600 * 1000;
 
