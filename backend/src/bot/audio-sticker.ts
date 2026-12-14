@@ -15,19 +15,20 @@ import {
   proto,
 } from "@whiskeysockets/baileys";
 import type { Database } from "../db/database";
-import { addExifMetadata, watermarkSticker, StickerWatermarkSpec, animationFrameDelays } from "./sticker";
+import { addExifMetadata, watermarkSticker, StickerWatermarkSpec } from "./sticker";
 import { isAbortError, throwIfAborted } from "./cancel";
 
 const execFileAsync = promisify(execFile);
 
-export const AUDIO_STICKER_VIDEO_DEFAULT_SECONDS = 15;
-export const AUDIO_STICKER_VIDEO_MAX_SECONDS = 15;
+export const AUDIO_STICKER_VIDEO_DEFAULT_SECONDS = 30;
+export const AUDIO_STICKER_VIDEO_MAX_SECONDS = 30;
 export const AUDIO_STICKER_VIDEO_MAX_FPS_DEFAULT_SECONDS = 3;
-export const AUDIO_STICKER_STATIC_MAX_SECONDS = 15;
+export const AUDIO_STICKER_STATIC_MAX_SECONDS = 30;
 export const AUDIO_STICKER_VIDEO_MAX_FPS = 30;
-// WhatsApp enforces a strict 500KB (512,000B) cap on the animated WebP file itself
-// (audioMessage is uploaded independently on /mms/audio) and 100KB on static stickers.
-export const MAX_ANIMATED_AUDIO_STICKER_WEBP_BYTES = 492_000;
+// WhatsApp Sound Stickers (audioStickerMessage #134) accept up to 1 MiB (1,048,576 B)
+// animated WebP + up to 30s / 1 MB Ogg Opus audio (empirical limit ~1.01 MB; fails >=1.07 MB).
+// Keep safe headroom below 1,000,000 B after EXIF metadata; static stickers stay under 100 KB.
+export const MAX_ANIMATED_AUDIO_STICKER_WEBP_BYTES = 970_000;
 export const MAX_STATIC_AUDIO_STICKER_WEBP_BYTES = 95_000;
 const WIRE_PROFILE_SETTING_KEY = "audio_sticker:wire_profile";
 const LAST_NATIVE_DUMP_KEY = "audio_sticker:last_native_dump";
@@ -333,8 +334,8 @@ function parseTimestampToken(raw: string): number | null {
 
 /**
  * Parses optional video clip arguments for `.sa` on videos:
- * - `.sa 10` / `.sa 5s` -> start=0, maxSeconds=clamped(1..15)
- * - `.sa 4-12` / `.sa 0:05-0:15` -> start=5, maxSeconds=clamped(end-start, 1..15)
+ * - `.sa 10` / `.sa 25s` -> start=0, maxSeconds=clamped(1..30)
+ * - `.sa 4-25` / `.sa 0:05-0:30` -> start=5, maxSeconds=clamped(end-start, 1..30)
  * - `.sa max` prioritizes frame rate for a short clip within the sticker size budget.
  */
 export function parseAudioStickerVideoClipArg(
@@ -598,19 +599,39 @@ async function probeVideoMetadata(
   return { durationSec, width, height, fps };
 }
 
-interface SmoothCrispTier {
+interface AudioStickerLadderStep {
   fps: number;
-  size: number;
-  qualities: number[];
+  detail: number;
+  quality: number;
+}
+
+const animatedWebpCodecCache = new Map<string, "libwebp_anim" | "libwebp">();
+
+async function resolveAnimatedWebpCodec(ffmpegBin: string): Promise<"libwebp_anim" | "libwebp"> {
+  const cached = animatedWebpCodecCache.get(ffmpegBin);
+  if (cached) return cached;
+  try {
+    const { stdout } = await execFileAsync(ffmpegBin, ["-hide_banner", "-encoders"], {
+      timeout: 10_000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    });
+    const codec: "libwebp_anim" | "libwebp" = /\blibwebp_anim\b/.test(stdout)
+      ? "libwebp_anim"
+      : "libwebp";
+    animatedWebpCodecCache.set(ffmpegBin, codec);
+    return codec;
+  } catch {
+    return "libwebp";
+  }
 }
 
 /**
- * Converts a video clip into a synchronized smooth animated WebP sticker (up to 15s, strictly under
- * WhatsApp's 500KB cap) + RFC 7845-compliant OGG Opus audio track.
+ * Converts a video clip into a synchronized HD 512x512 animated WebP sticker (up to 30s, strictly
+ * under WhatsApp's 1 MiB sound-sticker WebP limit) + RFC 7845-compliant OGG Opus audio track.
  *
- * Uses light temporal denoising (`hqdn3d=1.2:1.2:1.2:1.2`) to stabilize static backgrounds +
- * `sharp` libwebp 1.6.0 WebPAnimEncoder with `smartDeblock: true` and adaptive square canvas
- * sizing (512 -> 384 -> 320 -> 288 -> 256) within a 512px canvas.
+ * Streams directly through FFmpeg libwebp/libwebp_anim out-of-process to keep worker RAM tiny
+ * while delivering full 512x512 sharpness and smooth FPS even on 15-30 second videos.
  */
 export async function videoToAudioStickerAssets(
   videoBuffer: Buffer,
@@ -619,7 +640,7 @@ export async function videoToAudioStickerAssets(
   clipOpts?: AudioStickerVideoClipOptions,
   signal?: AbortSignal,
 ): Promise<AudioStickerPayload> {
-  return runStickerWorker("audio",videoBuffer,{packName,author,clipOpts},signal);
+  return runStickerWorker("audio", videoBuffer, { packName, author, clipOpts }, signal);
 }
 
 export async function encodeVideoAudioSticker(
@@ -633,12 +654,15 @@ export async function encodeVideoAudioSticker(
   const ffmpegBin = process.env.FFMPEG_PATH || ffmpeg.path;
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "aiko-sa-vid-"));
   const inPath = path.join(tmpDir, "in.mp4");
-  const fallbackOutPath = path.join(tmpDir, "fallback.webp");
+  const outPath = path.join(tmpDir, "out.webp");
 
   try {
     await fsp.writeFile(inPath, videoBuffer);
     throwIfAborted(signal);
-    const meta = await probeVideoMetadata(ffmpegBin, inPath);
+    const [meta, webpCodec] = await Promise.all([
+      probeVideoMetadata(ffmpegBin, inPath),
+      resolveAnimatedWebpCodec(ffmpegBin),
+    ]);
     throwIfAborted(signal);
 
     const requestedStart =
@@ -677,248 +701,232 @@ export async function encodeVideoAudioSticker(
     );
 
     const maxWebpBytes = MAX_ANIMATED_AUDIO_STICKER_WEBP_BYTES;
-    const maxRawBytes = 128 * 1024 * 1024;
     const isSquare = meta.width > 0 && meta.height > 0 && Math.abs(meta.width - meta.height) <= 2;
-    const channels: 3 | 4 = isSquare ? 3 : 4;
-    const pixFmt = isSquare ? "rgb24" : "rgba";
     const sourceMaxFps = Math.max(
       1,
       Math.min(clipOpts?.maxQuality ? AUDIO_STICKER_VIDEO_MAX_FPS : 24, Math.round(meta.fps)),
     );
 
-    // Prioritize smooth frame rate within WhatsApp's strict 500 KB / 512x512 WebP ceiling.
-    const tiers: SmoothCrispTier[] = clipOpts?.maxQuality
+    // Ordered from sharpest/smoothest down to lighter fallbacks within WhatsApp's 1 MiB sound-sticker cap.
+    const rawLadder: AudioStickerLadderStep[] = clipOpts?.maxQuality
       ? [
-          { fps: 30, size: 384, qualities: [55, 42, 30] },
-          { fps: 24, size: 384, qualities: [55, 42, 28] },
-          { fps: 24, size: 320, qualities: [52, 38, 24] },
-          { fps: 20, size: 320, qualities: [50, 36, 22] },
-          { fps: 18, size: 288, qualities: [46, 32, 20] },
-          { fps: 15, size: 256, qualities: [42, 28, 16] },
-          { fps: 12, size: 256, qualities: [38, 24, 14] },
+          { fps: 30, detail: 512, quality: 72 },
+          { fps: 24, detail: 512, quality: 68 },
+          { fps: 24, detail: 512, quality: 52 },
+          { fps: 20, detail: 512, quality: 52 },
+          { fps: 20, detail: 448, quality: 40 },
+          { fps: 18, detail: 448, quality: 35 },
+          { fps: 15, detail: 384, quality: 35 },
+          { fps: 12, detail: 320, quality: 28 },
+          { fps: 10, detail: 256, quality: 24 },
         ]
-      : effectiveDurationSec <= 3.5
+      : effectiveDurationSec <= 6.5
         ? [
-            { fps: 24, size: 512, qualities: [58, 44, 32] },
-            { fps: 20, size: 384, qualities: [54, 40, 28] },
-            { fps: 20, size: 320, qualities: [50, 36, 24] },
-            { fps: 18, size: 320, qualities: [46, 34, 22] },
-            { fps: 15, size: 288, qualities: [44, 30, 18] },
-            { fps: 12, size: 256, qualities: [40, 26, 14] },
+            { fps: 24, detail: 512, quality: 68 },
+            { fps: 20, detail: 512, quality: 62 },
+            { fps: 15, detail: 512, quality: 60 },
+            { fps: 15, detail: 512, quality: 44 },
+            { fps: 15, detail: 448, quality: 34 },
+            { fps: 12, detail: 448, quality: 34 },
+            { fps: 10, detail: 384, quality: 28 },
+            { fps: 8, detail: 320, quality: 24 },
+            { fps: 6, detail: 256, quality: 20 },
           ]
-        : effectiveDurationSec <= 5.5
+        : effectiveDurationSec <= 12.5
           ? [
-              { fps: 20, size: 384, qualities: [50, 36, 24] },
-              { fps: 18, size: 320, qualities: [46, 32, 20] },
-              { fps: 16, size: 320, qualities: [44, 30, 18] },
-              { fps: 15, size: 288, qualities: [42, 28, 16] },
-              { fps: 12, size: 256, qualities: [38, 24, 14] },
-              { fps: 10, size: 224, qualities: [34, 20, 10] },
+              { fps: 15, detail: 512, quality: 58 },
+              { fps: 15, detail: 512, quality: 42 },
+              { fps: 15, detail: 448, quality: 32 },
+              { fps: 12, detail: 512, quality: 40 },
+              { fps: 12, detail: 448, quality: 28 },
+              { fps: 10, detail: 512, quality: 34 },
+              { fps: 10, detail: 384, quality: 26 },
+              { fps: 8, detail: 384, quality: 24 },
+              { fps: 6, detail: 320, quality: 20 },
+              { fps: 4, detail: 256, quality: 16 },
             ]
-          : effectiveDurationSec <= 10.5
+          : effectiveDurationSec <= 20.5
             ? [
-                { fps: 15, size: 320, qualities: [44, 30, 18] },
-                { fps: 12, size: 288, qualities: [40, 26, 16] },
-                { fps: 12, size: 224, qualities: [32, 20, 12] },
-                { fps: 10, size: 256, qualities: [34, 22, 12] },
-                { fps: 10, size: 192, qualities: [24, 14, 7] },
-                { fps: 8, size: 256, qualities: [34, 20, 12] },
-                { fps: 6, size: 256, qualities: [38, 24, 14] },
-                { fps: 4, size: 256, qualities: [42, 28] },
+                { fps: 15, detail: 512, quality: 42 },
+                { fps: 15, detail: 512, quality: 26 },
+                { fps: 12, detail: 512, quality: 36 },
+                { fps: 12, detail: 512, quality: 25 },
+                { fps: 12, detail: 448, quality: 22 },
+                { fps: 10, detail: 512, quality: 38 },
+                { fps: 10, detail: 512, quality: 28 },
+                { fps: 10, detail: 448, quality: 22 },
+                { fps: 10, detail: 384, quality: 18 },
+                { fps: 8, detail: 448, quality: 26 },
+                { fps: 8, detail: 384, quality: 20 },
+                { fps: 8, detail: 320, quality: 16 },
+                { fps: 6, detail: 320, quality: 18 },
+                { fps: 5, detail: 256, quality: 15 },
+                { fps: 4, detail: 224, quality: 12 },
               ]
             : [
-                { fps: 12, size: 288, qualities: [40, 24, 14] },
-                { fps: 10, size: 256, qualities: [34, 20, 12] },
-                { fps: 10, size: 192, qualities: [22, 12, 7] },
-                { fps: 8, size: 256, qualities: [34, 20, 12] },
-                { fps: 8, size: 192, qualities: [24, 14, 7] },
-                { fps: 6, size: 256, qualities: [38, 22, 12] },
-                { fps: 6, size: 192, qualities: [28, 16, 8] },
-                { fps: 4, size: 256, qualities: [42, 28] },
+                { fps: 12, detail: 512, quality: 32 },
+                { fps: 12, detail: 448, quality: 22 },
+                { fps: 10, detail: 512, quality: 30 },
+                { fps: 10, detail: 448, quality: 22 },
+                { fps: 10, detail: 384, quality: 18 },
+                { fps: 8, detail: 512, quality: 28 },
+                { fps: 8, detail: 448, quality: 22 },
+                { fps: 8, detail: 384, quality: 18 },
+                { fps: 8, detail: 320, quality: 14 },
+                { fps: 6, detail: 384, quality: 24 },
+                { fps: 6, detail: 320, quality: 18 },
+                { fps: 6, detail: 256, quality: 14 },
+                { fps: 5, detail: 256, quality: 14 },
+                { fps: 4, detail: 224, quality: 12 },
+                { fps: 4, detail: 192, quality: 10 },
               ];
 
-    let chosenWebp: Buffer | null = null;
-    let chosenInfo = "";
-    const seenTierKeys = new Set<string>();
-
-    for (const tier of tiers) {
-      throwIfAborted(signal);
-      const targetFps = Math.min(
-        tier.fps,
-        sourceMaxFps,
-        Math.max(1, Math.floor(maxRawBytes / (512 * 512 * channels * effectiveDurationSec))),
-      );
-      const tierKey = `${targetFps}@${tier.size}`;
-      if (seenTierKeys.has(tierKey)) continue;
-      seenTierKeys.add(tierKey);
-
-      const denoise = tier.size <= 224 ? "hqdn3d=2:2:8:8" : "hqdn3d=1.5:1.5:6:6";
-      const upFlags = tier.size < 512 ? "bilinear" : "lanczos";
-      const vfParts = [
-        `fps=${targetFps}`,
-        "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
-        "setsar=1",
-        denoise,
-        ...(tier.size < 512
-          ? [`scale=${tier.size}:${tier.size}:force_original_aspect_ratio=decrease:flags=area`]
-          : []),
-        `scale=512:512:force_original_aspect_ratio=decrease:flags=${upFlags}`,
-        `format=${pixFmt}`,
-        ...(channels === 4
-          ? ["pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000"]
-          : [`scale=512:512:flags=${upFlags}`]),
-      ];
-      const vf = vfParts.join(",");
-
-      const { stdout: rawFrames } = await execFileAsync(
-        ffmpegBin,
-        [
-          "-nostdin",
-          ...(safeStart > 0 ? ["-ss", String(safeStart)] : []),
-          "-i",
-          inPath,
-          "-vf",
-          vf,
-          "-t",
-          String(clipSeconds),
-          "-an",
-          "-f",
-          "rawvideo",
-          "-pix_fmt",
-          pixFmt,
-          "pipe:1",
-        ],
-        {
-          encoding: "buffer",
-          timeout: 45_000,
-          maxBuffer: 256 * 1024 * 1024,
-          windowsHide: true,
-          signal,
-        },
-      );
-
-      const frameBytes = 512 * 512 * channels;
-      const frameCount = Math.floor(rawFrames.length / frameBytes);
-      if (frameCount <= 0) continue;
-
-      const trimmedRaw = rawFrames.subarray(0, frameCount * frameBytes);
-      const delays = animationFrameDelays(frameCount, targetFps);
-
-      const encodeCandidate = async (quality: number, minSize: boolean) => {
-        throwIfAborted(signal);
-        const rawWebp = await sharp(trimmedRaw, {
-          raw: {
-            width: 512,
-            height: 512 * frameCount,
-            channels,
-            pageHeight: 512,
-          },
-        })
-          .webp({
-            quality,
-            effort: frameCount > 90 && !minSize ? 3 : 4,
-            smartSubsample: false,
-            smartDeblock: true,
-            minSize,
-            loop: 0,
-            delay: delays,
-          })
-          .toBuffer();
-        const withExif = addExifMetadata(rawWebp, packName, author);
-        const info = `${targetFps}fps ${tier.size}x${tier.size} q=${quality}${minSize ? " minSize" : ""} ${pixFmt}`;
-        if (!chosenWebp || withExif.length < chosenWebp.length) {
-          chosenWebp = withExif;
-          chosenInfo = info;
-        }
-        return { withExif, info };
-      };
-
-      let fitFound = false;
-      for (let qi = 0; qi < tier.qualities.length; qi++) {
-        const quality = tier.qualities[qi];
-        const isLastQuality = qi === tier.qualities.length - 1;
-        const { withExif, info } = await encodeCandidate(quality, false);
-        if (withExif.length <= maxWebpBytes) {
-          chosenWebp = withExif;
-          chosenInfo = info;
-          fitFound = true;
-          break;
-        }
-        // Only spend extra CPU on minSize=true when fast encode is within ~18% of budget.
-        if (withExif.length <= maxWebpBytes * 1.18) {
-          const squeezed = await encodeCandidate(quality, true);
-          if (squeezed.withExif.length <= maxWebpBytes) {
-            chosenWebp = squeezed.withExif;
-            chosenInfo = squeezed.info;
-            fitFound = true;
-            break;
-          }
-        }
-        if (isLastQuality) break;
-        // Far above budget even for the lowest quality in this tier: move to next tier right away.
-        if (withExif.length > maxWebpBytes * 1.85) {
-          break;
-        }
-        // Moderately far above budget: jump straight to the tier's lowest quality.
-        if (withExif.length > maxWebpBytes * 1.45 && qi + 1 < tier.qualities.length - 1) {
-          qi = tier.qualities.length - 2;
-        }
-      }
-
-      if (fitFound) break;
+    const ladder: AudioStickerLadderStep[] = [];
+    const seenKeys = new Set<string>();
+    for (const step of rawLadder) {
+      const clampedFps = Math.min(step.fps, sourceMaxFps);
+      const key = `${clampedFps}@${step.detail}@${step.quality}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      ladder.push({ ...step, fps: clampedFps });
     }
 
-    // Defensive fallback if rawvideo pipe ever yielded 0 frames
-    if (!chosenWebp) {
-      const alphaPrefix = isSquare ? "" : "format=yuva420p,";
-      const pixFmtArgs = isSquare ? [] : ["-pix_fmt", "yuva420p"];
+    const encodeRung = async (step: AudioStickerLadderStep, compressionLevel = 4) => {
+      throwIfAborted(signal);
+      await fsp.rm(outPath, { force: true }).catch(() => {});
+      const denoise = step.detail <= 256 ? "hqdn3d=1.5:1.5:6:6" : "hqdn3d=1:1:4:4";
+      const vfParts = isSquare
+        ? [
+            `fps=${step.fps}`,
+            "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
+            "setsar=1",
+            denoise,
+            ...(step.detail < 512
+              ? [
+                  `scale=${step.detail}:${step.detail}:flags=area`,
+                  "scale=512:512:flags=bicubic",
+                ]
+              : ["scale=512:512:flags=lanczos"]),
+            "format=yuv420p",
+          ]
+        : [
+            `fps=${step.fps}`,
+            "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
+            "setsar=1",
+            denoise,
+            ...(step.detail < 512
+              ? [
+                  `scale=${step.detail}:${step.detail}:force_original_aspect_ratio=decrease:flags=area`,
+                  "scale=512:512:force_original_aspect_ratio=decrease:flags=bicubic",
+                ]
+              : ["scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos"]),
+            "format=rgba",
+            "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0",
+            "format=yuva420p",
+          ];
+
       await execFileAsync(
         ffmpegBin,
         [
           "-nostdin",
+          "-loglevel",
+          "error",
           "-y",
-          ...(safeStart > 0 ? ["-ss", String(safeStart)] : []),
+          ...(safeStart > 0 ? ["-ss", safeStart.toFixed(3)] : []),
           "-i",
           inPath,
-          "-vcodec",
-          "libwebp",
+          "-t",
+          clipSeconds.toFixed(3),
+          "-an",
+          "-vf",
+          vfParts.join(","),
+          "-c:v",
+          webpCodec,
           "-lossless",
           "0",
           "-compression_level",
-          "6",
+          String(compressionLevel),
           "-q:v",
-          "32",
-          "-vf",
-          `scale=320:320:force_original_aspect_ratio=decrease:flags=lanczos,fps=10,${alphaPrefix}pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000`,
-          ...pixFmtArgs,
+          String(step.quality),
           "-loop",
           "0",
-          "-t",
-          String(clipSeconds),
-          "-preset",
-          "default",
-          "-an",
-          "-vsync",
-          "0",
-          fallbackOutPath,
+          "-f",
+          "webp",
+          outPath,
         ],
-        { timeout: 45_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal },
+        { timeout: 60_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal },
       );
       throwIfAborted(signal);
-      chosenWebp = addExifMetadata(await fsp.readFile(fallbackOutPath), packName, author);
-      chosenInfo = "ffmpeg-fallback 10fps 512x512";
+      const rawWebp = await fsp.readFile(outPath);
+      const withExif = addExifMetadata(rawWebp, packName, author);
+      const info = `${step.fps}fps ${step.detail}px q=${step.quality} cl=${compressionLevel} ${isSquare ? "yuv420p" : "yuva420p"}`;
+      return { withExif, info };
+    };
+
+    const evaluated = new Map<number, { withExif: Buffer; info: string }>();
+    let bestFittingIdx: number | null = null;
+    let smallestOverall: { withExif: Buffer; info: string } | null = null;
+
+    const runIdx = async (idx: number, compressionLevel = 4) => {
+      if (compressionLevel === 4 && evaluated.has(idx)) {
+        return evaluated.get(idx)!;
+      }
+      const res = await encodeRung(ladder[idx], compressionLevel);
+      if (compressionLevel === 4) evaluated.set(idx, res);
+      if (!smallestOverall || res.withExif.length < smallestOverall.withExif.length) {
+        smallestOverall = res;
+      }
+      if (res.withExif.length <= maxWebpBytes && (bestFittingIdx === null || idx < bestFittingIdx)) {
+        bestFittingIdx = idx;
+      }
+      return res;
+    };
+
+    let idx = 0;
+    let prevFailedIdx = -1;
+    while (idx < ladder.length) {
+      const res = await runIdx(idx, 4);
+      if (res.withExif.length <= maxWebpBytes) {
+        // If we skipped higher-quality rungs, climb back into the gap to pick the sharpest fit.
+        if (idx - prevFailedIdx > 1) {
+          for (let probeIdx = idx - 1; probeIdx > prevFailedIdx; probeIdx--) {
+            const probeRes = await runIdx(probeIdx, 4);
+            if (probeRes.withExif.length > maxWebpBytes) break;
+          }
+        }
+        break;
+      }
+      // If very close to budget (<= 1.05x), try max compression level 6 before dropping a rung.
+      if (res.withExif.length <= maxWebpBytes * 1.05) {
+        const tight = await runIdx(idx, 6);
+        if (tight.withExif.length <= maxWebpBytes) {
+          evaluated.set(idx, tight);
+          break;
+        }
+      }
+      prevFailedIdx = idx;
+      if (idx === ladder.length - 1) break;
+      const ratio = res.withExif.length / maxWebpBytes;
+      const jump = ratio > 1.65 ? 3 : ratio > 1.28 ? 2 : 1;
+      idx = Math.min(ladder.length - 1, idx + jump);
+    }
+
+    const chosen =
+      bestFittingIdx !== null ? evaluated.get(bestFittingIdx)! : smallestOverall;
+    if (!chosen) {
+      throw new Error("Gagal mengonversi video menjadi stiker animasi.");
     }
 
     console.log(
-      `[AudioSticker] Encoded video clip (${effectiveDurationSec.toFixed(1)}s${safeStart > 0 ? ` @${safeStart}s` : ""}): ${chosenInfo}, webp=${chosenWebp.length}B, ogg=${audio.ogg.length}B`,
+      `[AudioSticker] Encoded video clip (${effectiveDurationSec.toFixed(1)}s${safeStart > 0 ? ` @${safeStart}s` : ""}): ${chosen.info}, webp=${chosen.withExif.length}B, ogg=${audio.ogg.length}B`,
     );
 
-    if (chosenWebp.length > maxWebpBytes) {
-      throw new Error("Animasi masih melebihi 500 KB. Potong klip lebih pendek agar stiker tetap jelas.");
+    if (chosen.withExif.length > maxWebpBytes) {
+      throw new Error("Animasi masih melebihi 1 MB. Potong klip lebih pendek agar stiker tetap tajam dan lancar.");
     }
-    const pngThumbnail = await buildStickerPngThumbnail(chosenWebp);
+    const pngThumbnail = await buildStickerPngThumbnail(chosen.withExif);
     return {
-      webp: chosenWebp,
+      webp: chosen.withExif,
       isAnimated: true,
       audio,
       pngThumbnail,

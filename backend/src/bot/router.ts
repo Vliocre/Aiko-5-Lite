@@ -880,9 +880,6 @@ export function setupRouter(
           msg.documentMessage?.contextInfo ||
           directSticker?.contextInfo;
         const quoted = normalizeMessageContent(contextInfo?.quotedMessage);
-        if (contextInfo?.quotedMessage) {
-          observeIncomingAudioSticker(db, contextInfo.quotedMessage);
-        }
         const quotedSticker = findSentAudioSticker(db, chatId, contextInfo?.stanzaId)
           || unwrapStickerMessage(quoted || contextInfo?.quotedMessage);
 
@@ -3263,13 +3260,13 @@ export function setupRouter(
                   continue;
                 }
 
-                // Video clips use up to 15 seconds; explicit ranges select a segment of the source.
+                // Video clips use up to 30 seconds; explicit ranges select a segment of the source.
                 if (videoTarget) {
                   if ((videoTarget.seconds || 0) > 60) {
                     await sock.sendMessage(
                       chatId,
                       {
-                        text: "Videonya kepanjangan (maks. 60 detik). Kamu bisa potong sampai 15 detik, misalnya *.sa 15* atau *.sa 5-13* ya.",
+                        text: "Videonya kepanjangan (maks. 60 detik). Kamu bisa potong sampai 30 detik, misalnya *.sa 30* atau *.sa 5-25* ya.",
                       },
                       replyOptions,
                     );
@@ -3394,7 +3391,7 @@ export function setupRouter(
                 await sock.sendMessage(
                   chatId,
                   {
-                    text: "Cara bikin stiker audio pakai *.sa*:\n1. Kirim/balas video dengan *.sa* (hingga 15 detik 512x512 <500KB + suaranya; pakai *.sa max* untuk prioritas FPS tertinggi 18-30fps ~3 detik, atau potong `.sa 5` / `.sa 5-15`)\n2. Balas pesan VN/audio dengan *.sa* dulu, lalu balas foto atau stiker dengan *.sa*",
+                    text: "Cara bikin stiker audio pakai *.sa*:\n1. Kirim/balas video dengan *.sa* (HD 512x512 hingga 30 detik <1 MB + suaranya; pakai *.sa max* untuk FPS tertinggi 20-30fps ~3 detik, atau potong `.sa 10` / `.sa 5-25`)\n2. Balas pesan VN/audio dengan *.sa* dulu, lalu balas foto atau stiker dengan *.sa*",
                   },
                   replyOptions,
                 );
@@ -3403,7 +3400,7 @@ export function setupRouter(
                 console.error("[Router] Audio sticker (.sa) error:", err);
                 const msgText =
                   err instanceof Error &&
-                  /nggak ada suaranya|tidak bisa dibaca|Media maksimal|belum siap|Konversi stiker terlalu lama|Proses stiker berhenti|500 KB/i.test(err.message)
+                  /nggak ada suaranya|tidak bisa dibaca|Media maksimal|belum siap|Konversi stiker terlalu lama|Proses stiker berhenti|500 KB|1 MB/i.test(err.message)
                     ? err.message
                     : "Uwahh! Gagal membuat stiker audio. Pastikan video punya suara atau format media didukung ya!";
                 await sock.sendMessage(chatId, { text: msgText }, replyOptions);

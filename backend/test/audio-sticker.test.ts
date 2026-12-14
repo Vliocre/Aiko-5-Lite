@@ -611,9 +611,11 @@ test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth
   assert.equal(parseAudioStickerVideoClipArg("halah nyocot"), null);
   assert.deepEqual(parseAudioStickerVideoClipArg("10"), { startSeconds: 0, maxSeconds: 10 });
   assert.deepEqual(parseAudioStickerVideoClipArg("5s"), { startSeconds: 0, maxSeconds: 5 });
-  assert.deepEqual(parseAudioStickerVideoClipArg("25"), { startSeconds: 0, maxSeconds: 15 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("25"), { startSeconds: 0, maxSeconds: 25 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("45"), { startSeconds: 0, maxSeconds: 30 });
   assert.deepEqual(parseAudioStickerVideoClipArg("4-12"), { startSeconds: 4, maxSeconds: 8 });
   assert.deepEqual(parseAudioStickerVideoClipArg("0:05-0:20"), { startSeconds: 5, maxSeconds: 15 });
+  assert.deepEqual(parseAudioStickerVideoClipArg("0:05-0:45"), { startSeconds: 5, maxSeconds: 30 });
   assert.equal(parseAudioStickerVideoClipArg("12-4"), null);
   assert.deepEqual(parseAudioStickerVideoClipArg("max"), { maxQuality: true });
   assert.deepEqual(parseAudioStickerVideoClipArg("MAX 5"), { startSeconds: 0, maxSeconds: 5, maxQuality: true });
@@ -651,17 +653,17 @@ test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth
     );
     const wideMp4 = await fs.readFile(mp4Path);
 
-    // Default .sa keeps up to 10s full duration (9s video stays 9s) smooth (>=10fps) & crisp (<500KB) with transparent 16:9 letterbox
+    // Default .sa keeps full 9s duration smooth (>=12fps) & crisp (<1 MB) with transparent 16:9 letterbox
     const defaultAssets = await videoToAudioStickerAssets(wideMp4, "Aiko", "Stiker Audio Aiko");
-    assert.ok(defaultAssets.webp.length <= 496_000, `Expected <=496KB, got ${defaultAssets.webp.length}`);
+    assert.ok(defaultAssets.webp.length <= 970_000, `Expected <=970KB, got ${defaultAssets.webp.length}`);
     assert.ok(defaultAssets.audio.seconds >= 8 && defaultAssets.audio.seconds <= 10, `Expected ~9s default, got ${defaultAssets.audio.seconds}s`);
     assertValidRfc7845OggOpus(defaultAssets.audio.ogg);
 
-    // Verify square canvas (256..512), smooth >=10fps (>=90 frames for 9s), & transparent letterbox top pixel on 16:9 video
+    // Verify 512x512 square canvas, smooth >=12fps (>=105 frames for 9s), & transparent letterbox top pixel on 16:9 video
     const meta = await sharp(defaultAssets.webp, { animated: true }).metadata();
-    assert.equal(meta.width, meta.pageHeight, "Sticker canvas must remain strictly 1:1 square");
-    assert.ok((meta.width || 0) >= 256 && (meta.width || 0) <= 512);
-    assert.ok((meta.pages || 0) >= 85, `Expected smooth >=10fps (>=85 frames for 9s), got ${meta.pages}`);
+    assert.equal(meta.width, 512, "Sticker canvas must remain 512x512");
+    assert.equal(meta.pageHeight, 512, "Sticker canvas must remain strictly 1:1 square");
+    assert.ok((meta.pages || 0) >= 105, `Expected smooth >=12fps (>=105 frames for 9s), got ${meta.pages}`);
     const topPixel = await sharp(defaultAssets.webp, { animated: false, page: 0 })
       .extract({ left: 0, top: 0, width: 1, height: 1 })
       .ensureAlpha()
@@ -669,11 +671,11 @@ test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth
       .toBuffer();
     assert.equal(topPixel[3], 0, "16:9 letterbox padding must remain transparent");
 
-    // Explicit shorter clip `.sa 5` trims cleanly to 5s under 500KB
+    // Explicit shorter clip `.sa 5` trims cleanly to 5s under 1 MB
     const shortAssets = await videoToAudioStickerAssets(wideMp4, "Aiko", "Stiker Audio Aiko", {
       maxSeconds: 5,
     });
-    assert.ok(shortAssets.webp.length <= 496_000, `Expected <=496KB, got ${shortAssets.webp.length}`);
+    assert.ok(shortAssets.webp.length <= 970_000, `Expected <=970KB, got ${shortAssets.webp.length}`);
     assert.ok(shortAssets.audio.seconds >= 4 && shortAssets.audio.seconds <= 6);
     assertValidRfc7845OggOpus(shortAssets.audio.ogg);
 
@@ -682,15 +684,15 @@ test("parseAudioStickerVideoClipArg and videoToAudioStickerAssets support smooth
       startSeconds: 3,
       maxSeconds: 4,
     });
-    assert.ok(trimmed.webp.length <= 496_000);
+    assert.ok(trimmed.webp.length <= 970_000);
     assert.ok(trimmed.audio.seconds >= 3 && trimmed.audio.seconds <= 5);
     assertValidRfc7845OggOpus(trimmed.audio.ogg);
 
-    // Verify `.sa max` mode stays strictly under WhatsApp's 500KB download cap while maximizing FPS (~3s default)
+    // Verify `.sa max` mode stays strictly under WhatsApp's 1 MiB sound-sticker cap while maximizing FPS (~3s default)
     const maxAssets = await videoToAudioStickerAssets(wideMp4, "Aiko", "Stiker Audio Aiko", {
       maxQuality: true,
     });
-    assert.ok(maxAssets.webp.length <= 496_000, `Expected .sa max <=496KB so WA always downloads it, got ${maxAssets.webp.length}`);
+    assert.ok(maxAssets.webp.length <= 970_000, `Expected .sa max <=970KB so WA always renders it, got ${maxAssets.webp.length}`);
     assert.ok(maxAssets.audio.seconds >= 2 && maxAssets.audio.seconds <= 4, `Expected ~3s default for .sa max, got ${maxAssets.audio.seconds}s`);
     const maxMeta = await sharp(maxAssets.webp, { animated: true }).metadata();
     assert.equal(maxMeta.width, maxMeta.pageHeight);
@@ -795,13 +797,13 @@ test("sent audio sticker descriptors survive database reopen and stay scoped to 
 });
 
 
-test("15-second audio stickers stay synchronized, decodable, and below the WebP size budget", async () => {
-  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-15-"));
+test("30-second audio stickers stay synchronized, decodable, and below the 1 MB sound-sticker WebP budget", async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-30-"));
   const input = path.join(folder, "input.mp4");
   try {
     await execFileAsync(ffmpeg.path, [
-      "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=duration=16:size=160x160:rate=8",
-      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=16",
+      "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=duration=31:size=160x160:rate=8",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=31",
       "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", input,
     ], { timeout: 30000, windowsHide: true });
     const beforeRss = process.memoryUsage().rss;
@@ -812,14 +814,14 @@ test("15-second audio stickers stay synchronized, decodable, and below the WebP 
     finally {clearInterval(sampleMemory);}
     assert.ok(peakRss-beforeRss < 96*1024*1024, `Parent RSS increased by ${(peakRss-beforeRss)/1024/1024} MB`);
     const meta = await sharp(result.webp, { animated: true }).metadata();
-    assert.equal(AUDIO_STICKER_VIDEO_MAX_SECONDS, 15);
-    assert.equal(AUDIO_STICKER_STATIC_MAX_SECONDS, 15);
-    assert.equal(result.audio.seconds, 15);
+    assert.equal(AUDIO_STICKER_VIDEO_MAX_SECONDS, 30);
+    assert.equal(AUDIO_STICKER_STATIC_MAX_SECONDS, 30);
+    assert.equal(result.audio.seconds, 30);
     assert.equal(meta.width, 512);
     assert.equal(meta.pageHeight, 512);
-    assert.ok(result.webp.length < 500000);
+    assert.ok(result.webp.length <= 970_000, `Expected <=970KB, got ${result.webp.length}`);
     const animationMs = meta.delay!.reduce((sum, delay) => sum + delay, 0);
-    assert.ok(Math.abs(animationMs - 15000) <= 100, String(animationMs));
+    assert.ok(Math.abs(animationMs - 30000) <= 150, String(animationMs));
     assertValidRfc7845OggOpus(result.audio.ogg);
     for (const page of [0, Math.floor(meta.pages! / 2), meta.pages! - 1]) {
       const {info} = await sharp(result.webp, {page, pages:1}).raw().toBuffer({resolveWithObject:true});
@@ -829,9 +831,9 @@ test("15-second audio stickers stay synchronized, decodable, and below the WebP 
   } finally { await fs.rm(folder, {recursive:true, force:true}); }
 });
 
-test("15-second 30fps video audio stickers maintain smooth >=10fps instead of collapsing to <=8fps or 4fps", async () => {
-  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-smooth15-"));
-  const input = path.join(folder, "motion15.mp4");
+test("16-second 30fps video audio stickers preserve full duration at smooth >=12fps HD within 1 MB", async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-smooth16-"));
+  const input = path.join(folder, "motion16.mp4");
   try {
     await execFileAsync(ffmpeg.path, [
       "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=368x368:rate=30:duration=16",
@@ -842,26 +844,26 @@ test("15-second 30fps video audio stickers maintain smooth >=10fps instead of co
     const meta = await sharp(result.webp, { animated: true }).metadata();
     assert.equal(meta.width, 512);
     assert.equal(meta.pageHeight, 512);
-    assert.ok(result.webp.length <= 492_000, `Expected <=492KB, got ${result.webp.length}`);
-    assert.ok((meta.pages || 0) >= 145, `Expected smooth >=10fps (>=145 frames for 15s), got ${meta.pages}`);
+    assert.ok(result.webp.length <= 970_000, `Expected <=970KB, got ${result.webp.length}`);
+    assert.ok((meta.pages || 0) >= 190, `Expected smooth >=12fps (>=190 frames for 16s), got ${meta.pages}`);
     const animationMs = meta.delay!.reduce((sum, delay) => sum + delay, 0);
-    assert.ok(Math.abs(animationMs - 15000) <= 120, String(animationMs));
+    assert.ok(Math.abs(animationMs - 16000) <= 150, String(animationMs));
     assertValidRfc7845OggOpus(result.audio.ogg);
   } finally { await fs.rm(folder, { recursive: true, force: true }); }
 });
 
-test("music Opus encoding limits downmix peaks and trims audio to 15 seconds", async () => {
+test("music Opus encoding limits downmix peaks and trims audio to 30 seconds", async () => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-headroom-"));
   const input = path.join(folder, "input.wav");
   const output = path.join(folder, "output.ogg");
   const pcm = path.join(folder, "output.pcm");
   try {
     await execFileAsync(ffmpeg.path, [
-      "-nostdin", "-y", "-f", "lavfi", "-i", "aevalsrc=0.9*sin(2*PI*440*t)+0.8*sin(2*PI*880*t):s=48000:d=16",
+      "-nostdin", "-y", "-f", "lavfi", "-i", "aevalsrc=0.9*sin(2*PI*440*t)+0.8*sin(2*PI*880*t):s=48000:d=32",
       "-c:a", "pcm_f32le", input,
     ], {timeout:30000, windowsHide:true});
     const audio = await transcodeToStickerOpus(await fs.readFile(input), AUDIO_STICKER_STATIC_MAX_SECONDS, "wav");
-    assert.equal(audio.seconds, 15);
+    assert.equal(audio.seconds, 30);
     assertValidRfc7845OggOpus(audio.ogg);
     await fs.writeFile(output, audio.ogg);
     await execFileAsync(ffmpeg.path, ["-nostdin", "-y", "-i", output, "-ar", "48000", "-ac", "1", "-f", "s16le", pcm], {timeout:15000, windowsHide:true});
@@ -871,7 +873,7 @@ test("music Opus encoding limits downmix peaks and trims audio to 15 seconds", a
       peak = Math.max(peak, Math.abs(samples.readInt16LE(offset)) / 32768);
     }
     assert.ok(peak <= 0.98, String(peak));
-    assert.ok(Math.abs(samples.length / 2 / 48000 - 15) < 0.02);
+    assert.ok(Math.abs(samples.length / 2 / 48000 - 30) < 0.02);
   } finally { await fs.rm(folder, {recursive:true, force:true}); }
 });
 
