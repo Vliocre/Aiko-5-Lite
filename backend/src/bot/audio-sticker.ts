@@ -902,6 +902,7 @@ export async function encodeVideoAudioSticker(
     );
 
     const maxWebpBytes = MAX_ANIMATED_AUDIO_STICKER_WEBP_BYTES;
+    const maxRawBytes = 128 * 1024 * 1024;
     const isSquare = meta.width > 0 && meta.height > 0 && Math.abs(meta.width - meta.height) <= 2;
     const channels: 3 | 4 = isSquare ? 3 : 4;
     const pixFmt = isSquare ? "rgb24" : "rgba";
@@ -910,46 +911,56 @@ export async function encodeVideoAudioSticker(
       Math.min(clipOpts?.maxQuality ? AUDIO_STICKER_VIDEO_MAX_FPS : 24, Math.round(meta.fps)),
     );
 
-    // Reduce frame rate and content size before resorting to stronger quantization.
+    // Prioritize smooth frame rate within WhatsApp's strict 500 KB / 512x512 WebP ceiling.
     const tiers: SmoothCrispTier[] = clipOpts?.maxQuality
       ? [
-          { fps: 30, size: 384, qualities: [55, 42] },
-          { fps: 24, size: 384, qualities: [55, 42] },
-          { fps: 24, size: 320, qualities: [55, 42] },
-          { fps: 20, size: 320, qualities: [52, 40] },
-          { fps: 18, size: 288, qualities: [48, 36] },
-          { fps: 15, size: 288, qualities: [45, 34] },
-          { fps: 12, size: 256, qualities: [42, 32] },
+          { fps: 30, size: 384, qualities: [55, 42, 30] },
+          { fps: 24, size: 384, qualities: [55, 42, 28] },
+          { fps: 24, size: 320, qualities: [52, 38, 24] },
+          { fps: 20, size: 320, qualities: [50, 36, 22] },
+          { fps: 18, size: 288, qualities: [46, 32, 20] },
+          { fps: 15, size: 256, qualities: [42, 28, 16] },
+          { fps: 12, size: 256, qualities: [38, 24, 14] },
         ]
       : effectiveDurationSec <= 3.5
         ? [
-            { fps: 24, size: 512, qualities: [55, 42] },
-            { fps: 20, size: 384, qualities: [52, 40] },
-            { fps: 20, size: 320, qualities: [52, 40] },
-            { fps: 18, size: 320, qualities: [48, 36] },
-            { fps: 15, size: 288, qualities: [45, 34] },
-            { fps: 12, size: 256, qualities: [42, 32] },
+            { fps: 24, size: 512, qualities: [58, 44, 32] },
+            { fps: 20, size: 384, qualities: [54, 40, 28] },
+            { fps: 20, size: 320, qualities: [50, 36, 24] },
+            { fps: 18, size: 320, qualities: [46, 34, 22] },
+            { fps: 15, size: 288, qualities: [44, 30, 18] },
+            { fps: 12, size: 256, qualities: [40, 26, 14] },
           ]
         : effectiveDurationSec <= 5.5
           ? [
-              { fps: 20, size: 384, qualities: [48, 38] },
-              { fps: 18, size: 320, qualities: [46, 36] },
-              { fps: 16, size: 320, qualities: [45, 36] },
-              { fps: 15, size: 288, qualities: [44, 34] },
-              { fps: 12, size: 288, qualities: [42, 32] },
-              { fps: 12, size: 256, qualities: [40, 32] },
+              { fps: 20, size: 384, qualities: [50, 36, 24] },
+              { fps: 18, size: 320, qualities: [46, 32, 20] },
+              { fps: 16, size: 320, qualities: [44, 30, 18] },
+              { fps: 15, size: 288, qualities: [42, 28, 16] },
+              { fps: 12, size: 256, qualities: [38, 24, 14] },
+              { fps: 10, size: 224, qualities: [34, 20, 10] },
             ]
-          : [
-              { fps: 15, size: 320, qualities: [42, 34] },
-              { fps: 12, size: 320, qualities: [38, 30] },
-              { fps: 12, size: 288, qualities: [36, 30] },
-              { fps: 12, size: 256, qualities: [38, 30] },
-              { fps: 10, size: 320, qualities: [36, 30] },
-              { fps: 10, size: 256, qualities: [42, 34] },
-              { fps: 8, size: 256, qualities: [40, 32] },
-              { fps: 6, size: 256, qualities: [42, 34] },
-              { fps: 4, size: 256, qualities: [42, 34] },
-            ];
+          : effectiveDurationSec <= 10.5
+            ? [
+                { fps: 15, size: 320, qualities: [44, 30, 18] },
+                { fps: 12, size: 288, qualities: [40, 26, 16] },
+                { fps: 12, size: 224, qualities: [32, 20, 12] },
+                { fps: 10, size: 256, qualities: [34, 22, 12] },
+                { fps: 10, size: 192, qualities: [24, 14, 7] },
+                { fps: 8, size: 256, qualities: [34, 20, 12] },
+                { fps: 6, size: 256, qualities: [38, 24, 14] },
+                { fps: 4, size: 256, qualities: [42, 28] },
+              ]
+            : [
+                { fps: 12, size: 288, qualities: [40, 24, 14] },
+                { fps: 10, size: 256, qualities: [34, 20, 12] },
+                { fps: 10, size: 192, qualities: [22, 12, 7] },
+                { fps: 8, size: 256, qualities: [34, 20, 12] },
+                { fps: 8, size: 192, qualities: [24, 14, 7] },
+                { fps: 6, size: 256, qualities: [38, 22, 12] },
+                { fps: 6, size: 192, qualities: [28, 16, 8] },
+                { fps: 4, size: 256, qualities: [42, 28] },
+              ];
 
     let chosenWebp: Buffer | null = null;
     let chosenInfo = "";
@@ -957,17 +968,32 @@ export async function encodeVideoAudioSticker(
 
     for (const tier of tiers) {
       throwIfAborted(signal);
-      const targetFps = Math.min(tier.fps, sourceMaxFps, Math.max(1, Math.floor(96 * 1024 * 1024 / (512 * 512 * channels * effectiveDurationSec))));
+      const targetFps = Math.min(
+        tier.fps,
+        sourceMaxFps,
+        Math.max(1, Math.floor(maxRawBytes / (512 * 512 * channels * effectiveDurationSec))),
+      );
       const tierKey = `${targetFps}@${tier.size}`;
       if (seenTierKeys.has(tierKey)) continue;
       seenTierKeys.add(tierKey);
 
-      const vf =
-        `hqdn3d=1.2:1.2:1.2:1.2,` +
-        `scale=${tier.size}:${tier.size}:force_original_aspect_ratio=decrease:flags=lanczos,` +
-        `fps=${targetFps},format=${pixFmt},` +
-        `pad=${tier.size}:${tier.size}:(ow-iw)/2:(oh-ih)/2:color=#00000000,` +
-        `scale=512:512:flags=lanczos,format=${pixFmt}`;
+      const denoise = tier.size <= 224 ? "hqdn3d=2:2:8:8" : "hqdn3d=1.5:1.5:6:6";
+      const upFlags = tier.size < 512 ? "bilinear" : "lanczos";
+      const vfParts = [
+        `fps=${targetFps}`,
+        "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
+        "setsar=1",
+        denoise,
+        ...(tier.size < 512
+          ? [`scale=${tier.size}:${tier.size}:force_original_aspect_ratio=decrease:flags=area`]
+          : []),
+        `scale=512:512:force_original_aspect_ratio=decrease:flags=${upFlags}`,
+        `format=${pixFmt}`,
+        ...(channels === 4
+          ? ["pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000"]
+          : [`scale=512:512:flags=${upFlags}`]),
+      ];
+      const vf = vfParts.join(",");
 
       const { stdout: rawFrames } = await execFileAsync(
         ffmpegBin,
@@ -1003,8 +1029,7 @@ export async function encodeVideoAudioSticker(
       const trimmedRaw = rawFrames.subarray(0, frameCount * frameBytes);
       const delays = animationFrameDelays(frameCount, targetFps);
 
-      let fitFound = false;
-      for (const quality of tier.qualities) {
+      const encodeCandidate = async (quality: number, minSize: boolean) => {
         throwIfAborted(signal);
         const rawWebp = await sharp(trimmedRaw, {
           raw: {
@@ -1016,29 +1041,52 @@ export async function encodeVideoAudioSticker(
         })
           .webp({
             quality,
-            effort: 4,
-            smartSubsample: true,
+            effort: frameCount > 90 && !minSize ? 3 : 4,
+            smartSubsample: false,
             smartDeblock: true,
-            minSize: false,
+            minSize,
             loop: 0,
             delay: delays,
           })
           .toBuffer();
-
         const withExif = addExifMetadata(rawWebp, packName, author);
+        const info = `${targetFps}fps ${tier.size}x${tier.size} q=${quality}${minSize ? " minSize" : ""} ${pixFmt}`;
         if (!chosenWebp || withExif.length < chosenWebp.length) {
           chosenWebp = withExif;
-          chosenInfo = `${targetFps}fps ${tier.size}x${tier.size} q=${quality} ${pixFmt}`;
+          chosenInfo = info;
         }
+        return { withExif, info };
+      };
+
+      let fitFound = false;
+      for (let qi = 0; qi < tier.qualities.length; qi++) {
+        const quality = tier.qualities[qi];
+        const isLastQuality = qi === tier.qualities.length - 1;
+        const { withExif, info } = await encodeCandidate(quality, false);
         if (withExif.length <= maxWebpBytes) {
           chosenWebp = withExif;
-          chosenInfo = `${targetFps}fps ${tier.size}x${tier.size} q=${quality} ${pixFmt}`;
+          chosenInfo = info;
           fitFound = true;
           break;
         }
-        // If >18% over budget, lowering quality inside this tier won't bridge the gap; jump to next tier.
-        if (withExif.length > maxWebpBytes * 1.18) {
+        // Only spend extra CPU on minSize=true when fast encode is within ~18% of budget.
+        if (withExif.length <= maxWebpBytes * 1.18) {
+          const squeezed = await encodeCandidate(quality, true);
+          if (squeezed.withExif.length <= maxWebpBytes) {
+            chosenWebp = squeezed.withExif;
+            chosenInfo = squeezed.info;
+            fitFound = true;
+            break;
+          }
+        }
+        if (isLastQuality) break;
+        // Far above budget even for the lowest quality in this tier: move to next tier right away.
+        if (withExif.length > maxWebpBytes * 1.85) {
           break;
+        }
+        // Moderately far above budget: jump straight to the tier's lowest quality.
+        if (withExif.length > maxWebpBytes * 1.45 && qi + 1 < tier.qualities.length - 1) {
+          qi = tier.qualities.length - 2;
         }
       }
 

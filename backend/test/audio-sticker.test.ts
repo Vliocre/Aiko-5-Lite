@@ -760,6 +760,27 @@ test("15-second audio stickers stay synchronized, decodable, and below the WebP 
   } finally { await fs.rm(folder, {recursive:true, force:true}); }
 });
 
+test("15-second 30fps video audio stickers maintain smooth >=10fps instead of collapsing to <=8fps or 4fps", async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-smooth15-"));
+  const input = path.join(folder, "motion15.mp4");
+  try {
+    await execFileAsync(ffmpeg.path, [
+      "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=368x368:rate=30:duration=16",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=16",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", input,
+    ], { timeout: 30000, windowsHide: true });
+    const result = await videoToAudioStickerAssets(await fs.readFile(input));
+    const meta = await sharp(result.webp, { animated: true }).metadata();
+    assert.equal(meta.width, 512);
+    assert.equal(meta.pageHeight, 512);
+    assert.ok(result.webp.length <= 492_000, `Expected <=492KB, got ${result.webp.length}`);
+    assert.ok((meta.pages || 0) >= 145, `Expected smooth >=10fps (>=145 frames for 15s), got ${meta.pages}`);
+    const animationMs = meta.delay!.reduce((sum, delay) => sum + delay, 0);
+    assert.ok(Math.abs(animationMs - 15000) <= 120, String(animationMs));
+    assertValidRfc7845OggOpus(result.audio.ogg);
+  } finally { await fs.rm(folder, { recursive: true, force: true }); }
+});
+
 test("music Opus encoding limits downmix peaks and trims audio to 15 seconds", async () => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-headroom-"));
   const input = path.join(folder, "input.wav");

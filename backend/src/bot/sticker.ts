@@ -19,7 +19,7 @@ ffmpeg.setFfmpegPath(ffmpegPath());
 export const MAX_ANIMATED_STICKER_BYTES = 495 * 1024;
 export const MAX_STICKER_SECONDS = 15;
 /** Decoded raw frame memory ceiling inside the isolated sticker worker. */
-const MAX_RAW_ANIMATION_BYTES = 120 * 1024 * 1024;
+const MAX_RAW_ANIMATION_BYTES = 128 * 1024 * 1024;
 const MIN_ANIMATED_FRAME_DELAY_MS = 10;
 
 export function animationFrameDelays(frameCount: number, fps: number): number[] {
@@ -559,6 +559,7 @@ async function encodeRawFramesToFitBudget(
     maxQuality: number;
     minQuality: number;
     effort?: number;
+    allowMinSize?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<{ sticker: Buffer | null; smallest: Buffer | null }> {
@@ -618,8 +619,8 @@ async function encodeRawFramesToFitBudget(
       },
     })
       .webp({
-        ...webpOpts,
         minSize: false,
+        ...webpOpts,
         loop: 0,
         delay: delays,
       })
@@ -649,16 +650,24 @@ async function encodeRawFramesToFitBudget(
     }
   }
 
-  const encodeLossy = (quality: number) =>
+  const encodeLossy = (quality: number, minSize = false) =>
     encodeWith({
       quality,
-      effort,
+      effort: minSize ? 4 : effort,
       smartDeblock: quality < 75,
+      minSize,
     });
 
   const qMax = Math.max(options.minQuality, Math.min(98, options.maxQuality));
-  const qMin = Math.max(20, Math.min(qMax, options.minQuality));
+  const qMin = Math.max(6, Math.min(qMax, options.minQuality));
   const qProbe = Math.max(qMin, Math.min(qMax, 90));
+
+  const trySqueeze = async (candidate: Buffer, quality: number): Promise<Buffer | null> => {
+    if (!options.allowMinSize) return null;
+    if (candidate.length > MAX_ANIMATED_STICKER_BYTES * 1.18) return null;
+    const squeezed = await encodeLossy(quality, true);
+    return squeezed.length <= MAX_ANIMATED_STICKER_BYTES ? squeezed : null;
+  };
 
   const probeSticker = await encodeLossy(qProbe);
   if (probeSticker.length <= MAX_ANIMATED_STICKER_BYTES) {
@@ -672,14 +681,16 @@ async function encodeRawFramesToFitBudget(
   }
 
   if (qProbe === qMin) {
-    return { sticker: null, smallest };
+    const squeezed = await trySqueeze(probeSticker, qProbe);
+    return { sticker: squeezed, smallest };
   }
 
   const ratio = probeSticker.length / MAX_ANIMATED_STICKER_BYTES;
   if (ratio > 2.6) {
     const minSticker = await encodeLossy(qMin);
     if (minSticker.length > MAX_ANIMATED_STICKER_BYTES) {
-      return { sticker: null, smallest };
+      const squeezed = await trySqueeze(minSticker, qMin);
+      return { sticker: squeezed, smallest };
     }
     if (minSticker.length <= MAX_ANIMATED_STICKER_BYTES * 0.82 && qProbe - qMin >= 16) {
       const midQ = Math.round((qMin + qProbe) / 2);
@@ -717,6 +728,11 @@ async function encodeRawFramesToFitBudget(
       }
       return { sticker: minSticker, smallest };
     }
+    const squeezed = await trySqueeze(minSticker, qMin);
+    if (squeezed) return { sticker: squeezed, smallest };
+  } else {
+    const squeezed = await trySqueeze(nextSticker, qNext);
+    if (squeezed) return { sticker: squeezed, smallest };
   }
 
   return { sticker: null, smallest };
@@ -961,22 +977,27 @@ async function extractFfmpegVideoFrames(
     fps: number | null;
     maxFrames?: number;
     includeShowinfo?: boolean;
+    denoise?: string;
+    smoothScale?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<{ rawFrames: Buffer; frameCount: number; ptsTimes: number[] }> {
   const pixFmt = channels === 3 ? "rgb24" : "rgba";
+  const downFlags = options.smoothScale && innerSize < 512 ? "area" : "lanczos";
+  const upFlags = options.smoothScale && innerSize < 512 ? "bilinear" : "lanczos";
   const vfParts = [
     ...(options.fps !== null ? [`fps=${options.fps}`] : []),
     "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
     "setsar=1",
+    ...(options.denoise ? [options.denoise] : []),
     ...(innerSize < 512
-      ? [`scale=${innerSize}:${innerSize}:force_original_aspect_ratio=decrease:flags=lanczos`]
+      ? [`scale=${innerSize}:${innerSize}:force_original_aspect_ratio=decrease:flags=${downFlags}`]
       : []),
-    "scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos",
+    `scale=512:512:force_original_aspect_ratio=decrease:flags=${upFlags}`,
     `format=${pixFmt}`,
     ...(channels === 4
       ? ["pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000"]
-      : ["scale=512:512:flags=lanczos"]),
+      : [`scale=512:512:flags=${upFlags}`]),
     ...(options.includeShowinfo ? ["showinfo"] : []),
   ];
 
@@ -1163,17 +1184,32 @@ export async function encodeVideoSticker(
       1,
       Math.floor(MAX_RAW_ANIMATION_BYTES / (frameBytes * effectiveDurationSec)),
     );
-    const fallbackTiers: Array<{ innerSize: number; fps: number; maxQuality: number; minQuality: number }> = [
-      { innerSize: 512, fps: 24, maxQuality: 84, minQuality: 42 },
-      { innerSize: 384, fps: 20, maxQuality: 76, minQuality: 38 },
-      { innerSize: 512, fps: 15, maxQuality: 74, minQuality: 40 },
-      { innerSize: 384, fps: 15, maxQuality: 68, minQuality: 36 },
-      { innerSize: 320, fps: 12, maxQuality: 60, minQuality: 34 },
-      { innerSize: 320, fps: 10, maxQuality: 54, minQuality: 32 },
-      { innerSize: 288, fps: 8, maxQuality: 48, minQuality: 30 },
-      { innerSize: 256, fps: 6, maxQuality: 44, minQuality: 28 },
-      { innerSize: 256, fps: 4, maxQuality: 42, minQuality: 26 },
-    ];
+    const fallbackTiers: Array<{ innerSize: number; fps: number; maxQuality: number; minQuality: number }> =
+      effectiveDurationSec > 10.5
+        ? [
+            { innerSize: 288, fps: 12, maxQuality: 44, minQuality: 14 },
+            { innerSize: 256, fps: 10, maxQuality: 38, minQuality: 12 },
+            { innerSize: 192, fps: 10, maxQuality: 24, minQuality: 7 },
+            { innerSize: 256, fps: 8, maxQuality: 36, minQuality: 12 },
+            { innerSize: 192, fps: 8, maxQuality: 24, minQuality: 7 },
+            { innerSize: 256, fps: 6, maxQuality: 40, minQuality: 12 },
+            { innerSize: 192, fps: 6, maxQuality: 28, minQuality: 8 },
+            { innerSize: 256, fps: 4, maxQuality: 42, minQuality: 24 },
+          ]
+        : [
+            { innerSize: 512, fps: 24, maxQuality: 84, minQuality: 36 },
+            { innerSize: 384, fps: 20, maxQuality: 76, minQuality: 30 },
+            { innerSize: 512, fps: 15, maxQuality: 74, minQuality: 32 },
+            { innerSize: 320, fps: 15, maxQuality: 62, minQuality: 18 },
+            { innerSize: 288, fps: 12, maxQuality: 54, minQuality: 16 },
+            { innerSize: 224, fps: 12, maxQuality: 46, minQuality: 12 },
+            { innerSize: 256, fps: 10, maxQuality: 48, minQuality: 12 },
+            { innerSize: 192, fps: 10, maxQuality: 34, minQuality: 7 },
+            { innerSize: 256, fps: 8, maxQuality: 44, minQuality: 12 },
+            { innerSize: 192, fps: 8, maxQuality: 36, minQuality: 10 },
+            { innerSize: 256, fps: 6, maxQuality: 44, minQuality: 14 },
+            { innerSize: 256, fps: 4, maxQuality: 42, minQuality: 24 },
+          ];
 
     const seenTierKeys = new Set<string>();
     for (const tier of fallbackTiers) {
@@ -1191,8 +1227,11 @@ export async function encodeVideoSticker(
       if (seenTierKeys.has(tierKey)) continue;
       seenTierKeys.add(tierKey);
 
+      const useSmoothFallback = tier.innerSize <= 320;
       const extracted = await extractFfmpegVideoFrames(tempInPath, clipSeconds, tier.innerSize, channels, {
         fps: targetFps,
+        smoothScale: useSmoothFallback,
+        denoise: useSmoothFallback ? (tier.innerSize <= 224 ? "hqdn3d=2:2:8:8" : "hqdn3d=1.5:1.5:6:6") : undefined,
         signal,
       });
       if (extracted.frameCount <= 0) continue;
@@ -1212,6 +1251,7 @@ export async function encodeVideoSticker(
           tryLossless: false,
           maxQuality: tier.maxQuality,
           minQuality: tier.minQuality,
+          allowMinSize: useSmoothFallback,
           signal,
         },
       );
