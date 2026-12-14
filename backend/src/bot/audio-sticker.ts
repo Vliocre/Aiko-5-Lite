@@ -707,78 +707,73 @@ export async function encodeVideoAudioSticker(
       Math.min(clipOpts?.maxQuality ? AUDIO_STICKER_VIDEO_MAX_FPS : 24, Math.round(meta.fps)),
     );
 
-    // Ordered from sharpest/smoothest down to lighter fallbacks within WhatsApp's 1 MiB sound-sticker cap.
+    // Quality-first smooth ladder within WhatsApp's 1 MiB sound-sticker cap:
+    // keep WebP quality >= 40 on primary rungs to avoid 16x16 VP8 macroblock artifacts on dark/face scenes,
+    // dropping FPS gracefully (15 -> 12 -> 10 -> 9 -> 8) before sacrificing per-frame sharpness.
     const rawLadder: AudioStickerLadderStep[] = clipOpts?.maxQuality
       ? [
-          { fps: 30, detail: 512, quality: 72 },
-          { fps: 24, detail: 512, quality: 68 },
-          { fps: 24, detail: 512, quality: 52 },
-          { fps: 20, detail: 512, quality: 52 },
-          { fps: 20, detail: 448, quality: 40 },
-          { fps: 18, detail: 448, quality: 35 },
-          { fps: 15, detail: 384, quality: 35 },
-          { fps: 12, detail: 320, quality: 28 },
-          { fps: 10, detail: 256, quality: 24 },
+          { fps: 30, detail: 512, quality: 75 },
+          { fps: 24, detail: 512, quality: 70 },
+          { fps: 24, detail: 512, quality: 56 },
+          { fps: 20, detail: 512, quality: 58 },
+          { fps: 18, detail: 512, quality: 52 },
+          { fps: 15, detail: 512, quality: 50 },
+          { fps: 12, detail: 448, quality: 44 },
+          { fps: 10, detail: 384, quality: 38 },
         ]
       : effectiveDurationSec <= 6.5
         ? [
-            { fps: 24, detail: 512, quality: 68 },
-            { fps: 20, detail: 512, quality: 62 },
-            { fps: 15, detail: 512, quality: 60 },
-            { fps: 15, detail: 512, quality: 44 },
-            { fps: 15, detail: 448, quality: 34 },
-            { fps: 12, detail: 448, quality: 34 },
-            { fps: 10, detail: 384, quality: 28 },
-            { fps: 8, detail: 320, quality: 24 },
-            { fps: 6, detail: 256, quality: 20 },
+            { fps: 24, detail: 512, quality: 72 },
+            { fps: 20, detail: 512, quality: 66 },
+            { fps: 15, detail: 512, quality: 66 },
+            { fps: 15, detail: 512, quality: 52 },
+            { fps: 12, detail: 512, quality: 54 },
+            { fps: 10, detail: 512, quality: 48 },
+            { fps: 8, detail: 448, quality: 42 },
+            { fps: 6, detail: 384, quality: 36 },
           ]
         : effectiveDurationSec <= 12.5
           ? [
-              { fps: 15, detail: 512, quality: 58 },
-              { fps: 15, detail: 512, quality: 42 },
-              { fps: 15, detail: 448, quality: 32 },
-              { fps: 12, detail: 512, quality: 40 },
-              { fps: 12, detail: 448, quality: 28 },
-              { fps: 10, detail: 512, quality: 34 },
-              { fps: 10, detail: 384, quality: 26 },
-              { fps: 8, detail: 384, quality: 24 },
-              { fps: 6, detail: 320, quality: 20 },
-              { fps: 4, detail: 256, quality: 16 },
+              { fps: 15, detail: 512, quality: 62 },
+              { fps: 15, detail: 512, quality: 48 },
+              { fps: 12, detail: 512, quality: 52 },
+              { fps: 12, detail: 512, quality: 42 },
+              { fps: 10, detail: 512, quality: 48 },
+              { fps: 9, detail: 512, quality: 48 },
+              { fps: 8, detail: 512, quality: 50 },
+              { fps: 8, detail: 448, quality: 40 },
+              { fps: 6, detail: 384, quality: 34 },
+              { fps: 4, detail: 320, quality: 28 },
             ]
           : effectiveDurationSec <= 20.5
             ? [
-                { fps: 15, detail: 512, quality: 42 },
-                { fps: 15, detail: 512, quality: 26 },
-                { fps: 12, detail: 512, quality: 36 },
-                { fps: 12, detail: 512, quality: 25 },
-                { fps: 12, detail: 448, quality: 22 },
-                { fps: 10, detail: 512, quality: 38 },
-                { fps: 10, detail: 512, quality: 28 },
-                { fps: 10, detail: 448, quality: 22 },
-                { fps: 10, detail: 384, quality: 18 },
-                { fps: 8, detail: 448, quality: 26 },
-                { fps: 8, detail: 384, quality: 20 },
-                { fps: 8, detail: 320, quality: 16 },
-                { fps: 6, detail: 320, quality: 18 },
-                { fps: 5, detail: 256, quality: 15 },
-                { fps: 4, detail: 224, quality: 12 },
+                { fps: 15, detail: 512, quality: 55 },
+                { fps: 12, detail: 512, quality: 50 },
+                { fps: 10, detail: 512, quality: 48 },
+                { fps: 10, detail: 512, quality: 40 },
+                { fps: 9, detail: 512, quality: 46 },
+                { fps: 8, detail: 512, quality: 56 },
+                { fps: 8, detail: 512, quality: 44 },
+                { fps: 8, detail: 448, quality: 40 },
+                { fps: 7, detail: 448, quality: 42 },
+                { fps: 6, detail: 448, quality: 40 },
+                { fps: 6, detail: 384, quality: 34 },
+                { fps: 5, detail: 320, quality: 30 },
+                { fps: 4, detail: 256, quality: 24 },
               ]
             : [
-                { fps: 12, detail: 512, quality: 32 },
-                { fps: 12, detail: 448, quality: 22 },
-                { fps: 10, detail: 512, quality: 30 },
-                { fps: 10, detail: 448, quality: 22 },
-                { fps: 10, detail: 384, quality: 18 },
-                { fps: 8, detail: 512, quality: 28 },
-                { fps: 8, detail: 448, quality: 22 },
-                { fps: 8, detail: 384, quality: 18 },
-                { fps: 8, detail: 320, quality: 14 },
-                { fps: 6, detail: 384, quality: 24 },
-                { fps: 6, detail: 320, quality: 18 },
-                { fps: 6, detail: 256, quality: 14 },
-                { fps: 5, detail: 256, quality: 14 },
-                { fps: 4, detail: 224, quality: 12 },
-                { fps: 4, detail: 192, quality: 10 },
+                { fps: 12, detail: 512, quality: 46 },
+                { fps: 10, detail: 512, quality: 44 },
+                { fps: 9, detail: 512, quality: 44 },
+                { fps: 8, detail: 512, quality: 46 },
+                { fps: 8, detail: 448, quality: 40 },
+                { fps: 7, detail: 448, quality: 40 },
+                { fps: 6, detail: 448, quality: 40 },
+                { fps: 6, detail: 384, quality: 36 },
+                { fps: 5, detail: 384, quality: 34 },
+                { fps: 5, detail: 320, quality: 28 },
+                { fps: 4, detail: 256, quality: 22 },
+                { fps: 4, detail: 192, quality: 16 },
               ];
 
     const ladder: AudioStickerLadderStep[] = [];
@@ -791,16 +786,15 @@ export async function encodeVideoAudioSticker(
       ladder.push({ ...step, fps: clampedFps });
     }
 
-    const encodeRung = async (step: AudioStickerLadderStep, compressionLevel = 4) => {
+    const encodeRung = async (step: AudioStickerLadderStep) => {
       throwIfAborted(signal);
       await fsp.rm(outPath, { force: true }).catch(() => {});
-      const denoise = step.detail <= 256 ? "hqdn3d=1.5:1.5:6:6" : "hqdn3d=1:1:4:4";
+      // Avoid temporal denoising (hqdn3d) so hard scene cuts never smear chroma/luma across frames.
       const vfParts = isSquare
         ? [
             `fps=${step.fps}`,
             "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
             "setsar=1",
-            denoise,
             ...(step.detail < 512
               ? [
                   `scale=${step.detail}:${step.detail}:flags=area`,
@@ -813,7 +807,6 @@ export async function encodeVideoAudioSticker(
             `fps=${step.fps}`,
             "scale=max(2\\,round(iw*sar)):max(2\\,ih):flags=lanczos",
             "setsar=1",
-            denoise,
             ...(step.detail < 512
               ? [
                   `scale=${step.detail}:${step.detail}:force_original_aspect_ratio=decrease:flags=area`,
@@ -844,9 +837,11 @@ export async function encodeVideoAudioSticker(
           webpCodec,
           "-lossless",
           "0",
+          "-preset",
+          "picture",
           "-compression_level",
-          String(compressionLevel),
-          "-q:v",
+          "4",
+          "-quality",
           String(step.quality),
           "-loop",
           "0",
@@ -859,7 +854,7 @@ export async function encodeVideoAudioSticker(
       throwIfAborted(signal);
       const rawWebp = await fsp.readFile(outPath);
       const withExif = addExifMetadata(rawWebp, packName, author);
-      const info = `${step.fps}fps ${step.detail}px q=${step.quality} cl=${compressionLevel} ${isSquare ? "yuv420p" : "yuva420p"}`;
+      const info = `${step.fps}fps ${step.detail}px q=${step.quality} picture ${isSquare ? "yuv420p" : "yuva420p"}`;
       return { withExif, info };
     };
 
@@ -867,12 +862,12 @@ export async function encodeVideoAudioSticker(
     let bestFittingIdx: number | null = null;
     let smallestOverall: { withExif: Buffer; info: string } | null = null;
 
-    const runIdx = async (idx: number, compressionLevel = 4) => {
-      if (compressionLevel === 4 && evaluated.has(idx)) {
+    const runIdx = async (idx: number) => {
+      if (evaluated.has(idx)) {
         return evaluated.get(idx)!;
       }
-      const res = await encodeRung(ladder[idx], compressionLevel);
-      if (compressionLevel === 4) evaluated.set(idx, res);
+      const res = await encodeRung(ladder[idx]);
+      evaluated.set(idx, res);
       if (!smallestOverall || res.withExif.length < smallestOverall.withExif.length) {
         smallestOverall = res;
       }
@@ -885,24 +880,16 @@ export async function encodeVideoAudioSticker(
     let idx = 0;
     let prevFailedIdx = -1;
     while (idx < ladder.length) {
-      const res = await runIdx(idx, 4);
+      const res = await runIdx(idx);
       if (res.withExif.length <= maxWebpBytes) {
         // If we skipped higher-quality rungs, climb back into the gap to pick the sharpest fit.
         if (idx - prevFailedIdx > 1) {
           for (let probeIdx = idx - 1; probeIdx > prevFailedIdx; probeIdx--) {
-            const probeRes = await runIdx(probeIdx, 4);
+            const probeRes = await runIdx(probeIdx);
             if (probeRes.withExif.length > maxWebpBytes) break;
           }
         }
         break;
-      }
-      // If very close to budget (<= 1.05x), try max compression level 6 before dropping a rung.
-      if (res.withExif.length <= maxWebpBytes * 1.05) {
-        const tight = await runIdx(idx, 6);
-        if (tight.withExif.length <= maxWebpBytes) {
-          evaluated.set(idx, tight);
-          break;
-        }
       }
       prevFailedIdx = idx;
       if (idx === ladder.length - 1) break;

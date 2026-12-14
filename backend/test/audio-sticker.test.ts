@@ -831,7 +831,7 @@ test("30-second audio stickers stay synchronized, decodable, and below the 1 MB 
   } finally { await fs.rm(folder, {recursive:true, force:true}); }
 });
 
-test("16-second 30fps video audio stickers preserve full duration at smooth >=12fps HD within 1 MB", async () => {
+test("16-second 30fps video audio stickers preserve full duration at crisp >=9fps HD within 1 MB", async () => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), "aiko-sa-smooth16-"));
   const input = path.join(folder, "motion16.mp4");
   try {
@@ -845,7 +845,7 @@ test("16-second 30fps video audio stickers preserve full duration at smooth >=12
     assert.equal(meta.width, 512);
     assert.equal(meta.pageHeight, 512);
     assert.ok(result.webp.length <= 970_000, `Expected <=970KB, got ${result.webp.length}`);
-    assert.ok((meta.pages || 0) >= 190, `Expected smooth >=12fps (>=190 frames for 16s), got ${meta.pages}`);
+    assert.ok((meta.pages || 0) >= 140, `Expected smooth crisp >=9fps (>=140 frames for 16s), got ${meta.pages}`);
     const animationMs = meta.delay!.reduce((sum, delay) => sum + delay, 0);
     assert.ok(Math.abs(animationMs - 16000) <= 150, String(animationMs));
     assertValidRfc7845OggOpus(result.audio.ogg);
